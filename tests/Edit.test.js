@@ -204,3 +204,46 @@ test('resolveHostPorts keeps a port the project itself holds', async () => {
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test('the PHP version can be changed to an offered one, and the image then needs a new build', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'phpv-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'composer.json'), JSON.stringify({ require: { php: '^8.2' } }));
+    const spec = { name: 'shop', stack: 'laravel', phpVersion: '8.3', phpBuiltVersion: '8.3', folder: dir };
+    const before = describeForEdit(spec).php;
+    assert.equal(before.version, '8.3');
+    assert.ok(before.versions.includes('8.2'));
+    assert.equal(before.composerPhp, '^8.2');
+    assert.equal(before.rebuildNeeded, false);
+
+    const next = applyServiceEdit(spec, { phpVersion: '8.2' });
+    assert.equal(next.phpVersion, '8.2');
+    assert.equal(describeForEdit(next).php.rebuildNeeded, true, 'built with 8.3, now set to 8.2');
+    assert.equal(applyServiceEdit(spec, {}).phpVersion, '8.3', 'a missing field keeps the version');
+    assert.throws(() => applyServiceEdit(spec, { phpVersion: '5.6' }), /Unsupported PHP version/);
+    assert.equal(applyServiceEdit({ name: 'web', stack: 'nestjs', nodeVersion: '22', folder: dir }, { phpVersion: '8.2' }).phpVersion, undefined, 'only Laravel has PHP');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Node projects change their Node version, Docker image projects their image tag', () => {
+  const node = { name: 'web', stack: 'nestjs', nodeVersion: '22', folder: '/x' };
+  const d = describeForEdit(node);
+  assert.equal(d.node.version, '22');
+  assert.ok(d.node.versions.includes('20'));
+  assert.equal(d.image, null);
+  assert.equal(applyServiceEdit(node, { nodeVersion: '20' }).nodeVersion, '20');
+  assert.equal(buildProject(applyServiceEdit(node, { nodeVersion: '20' })).services.find((s) => s.name === 'node').image, 'node:20-alpine');
+  assert.throws(() => applyServiceEdit(node, { nodeVersion: '9' }), /Unsupported Node version/);
+
+  const py = { name: 'api', stack: 'docker', image: 'python:3.12-slim', containerPort: 8000, command: '', folder: '/x', keepPackages: true };
+  const img = describeForEdit(py).image;
+  assert.deepEqual(img, { image: 'python:3.12-slim', repo: 'python', tag: '3.12-slim', language: 'Python' });
+  const next = applyServiceEdit(py, { image: 'python:3.13-slim' });
+  assert.equal(next.image, 'python:3.13-slim');
+  assert.equal(next.keepPackages, true, 'still a Python image, so the packages volume stays');
+  assert.equal(next.containerPort, 8000);
+  assert.throws(() => applyServiceEdit(py, { image: 'Bad Image!' }), /Invalid image/);
+  assert.equal(applyServiceEdit(py, {}).image, 'python:3.12-slim');
+});

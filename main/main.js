@@ -30,6 +30,8 @@ const {
   missingServices,
   projectLogs,
   projectVolumeNames,
+  removeProjectVolume,
+  purgeProject,
 } = require('./docker/containers');
 const { describeVolumes } = require('./stacks/volumes');
 const { startEvents } = require('./docker/events');
@@ -37,7 +39,11 @@ const { dockerHostPorts } = require('./docker/ports');
 const { setupProject, stepsFor, waitForApp } = require('./docker/pipeline');
 const { diagnoseContainer } = require('./docker/health');
 const cleanup = require('./docker/cleanup');
+const volumeBackup = require('./docker/volume-backup');
+const laravelRepair = require('./project/laravel-repair');
+const crypto = require('crypto');
 const userCompose = require('./compose/user-compose');
+const { composeProject, containerName } = require('./naming');
 const { generateCompose, writeComposeFile, validateProject, NAME_RE } = require('./compose/generate');
 const { resolveHostPorts, portsOf, applySavedPorts, toSavedPorts, isPortFree } = require('./network/ports');
 const { buildProject, stackLabel, mainWebService, mainWebPort, CREATABLE_STACKS } = require('./stacks');
@@ -394,6 +400,16 @@ async function startComposeProject(spec, options) {
   }
 }
 
+// Where volume backups go: Documents/ProjectDockHub backups/<project>.
+function backupsRoot() {
+  return path.join(app.getPath('documents'), 'ProjectDockHub backups');
+}
+
+function projectBackupsDir(name) {
+  if (!NAME_RE.test(name)) throw new Error('Invalid project name');
+  return path.join(backupsRoot(), name);
+}
+
 // The folder of an existing project: an absolute path to a folder that exists, not ProjectDockHub's own data.
 function checkExistingFolder(folder) {
   if (typeof folder !== 'string' || !path.isAbsolute(folder)) {
@@ -682,6 +698,14 @@ function registerIpcHandlers() {
     const apply = rebuild || (Boolean(options) && options.apply === true);
     // custom.ini must exist before Docker mounts it. Older projects get an empty one here.
     if (spec.stack === 'laravel') writePhpSettings(spec);
+    // A fresh clone has no storage/framework/... folders (.gitignore leaves them out): make the missing ones.
+    if (spec.stack === 'laravel') {
+      try {
+        laravelRepair.ensureLaravelDirs(spec.folder);
+      } catch (err) {
+        // Not fatal: the Fix button reports it.
+      }
+    }
     const config = applySavedPorts(configForStart(spec), spec.hostPorts);
 
     if (!apply && (await isProjectFullyRunning(spec.name, config.services.map((svc) => svc.name)))) {
@@ -727,7 +751,7 @@ function registerIpcHandlers() {
 
     const res = await setupProject({ composeFile: file, projectName: spec.name, config: resolved, report, log, rebuild });
     // The image now has these extensions, so the "rebuild needed" notice can go away.
-    if (res.ok && spec.stack === 'laravel') projects.updateSpec(spec.name, { phpBuilt: spec.phpExtensions || [] });
+    if (res.ok && spec.stack === 'laravel') projects.updateSpec(spec.name, { phpBuilt: spec.phpExtensions || [], phpBuiltVersion: spec.phpVersion });
     if (res.ok && spec.stack === 'laravel' && spec.vendorVolume === true) {
       // vendor/ is in a Docker volume: fill it the first time, and after composer.lock changed.
       report('up', null, 'Preparing the vendor volume');
@@ -945,10 +969,16 @@ function registerIpcHandlers() {
     // php.ini is written on every start (see project:start), but also here, so the file is there at once.
     if (spec.stack === 'laravel') {
       const extensionsChanged = JSON.stringify(spec.phpExtensions || []) !== JSON.stringify(next.phpExtensions || []);
-      writePhpSettings(next, { dockerfile: extensionsChanged });
+      const versionChanged = String(spec.phpVersion) !== String(next.phpVersion);
+      writePhpSettings(next, { dockerfile: extensionsChanged || versionChanged });
     }
 
     const saved = projects.updateSpec(spec.name, {
+      phpVersion: next.phpVersion,
+      nodeVersion: next.nodeVersion,
+      image: next.image,
+      // Projects from before this setting: the image they run was built with the old version.
+      phpBuiltVersion: spec.phpBuiltVersion || (spec.stack === 'laravel' ? spec.phpVersion : undefined),
       phpExtensions: next.phpExtensions,
       phpIni: next.phpIni,
       vendorVolume: next.vendorVolume,
@@ -1118,6 +1148,12 @@ function registerIpcHandlers() {
 
   // Live numbers for the details page. Only the project name is sent; the service is checked by openShell.
   handle('project:stats', (name) => projectStats(requireSpec(name).name));
+  // "Fix Laravel storage & caches": folders, stale caches, permissions, php artisan optimize:clear.
+  handle('laravel:repair', (name) => {
+    const spec = requireSpec(name);
+    if (spec.stack !== 'laravel') throw new Error('Only Laravel projects have this fix');
+    return laravelRepair.repairLaravel({ folder: spec.folder, container: containerName(spec.name, 'php') });
+  });
   // "Why?" for one service: state, exit code, health and the last log lines, explained.
   handle('container:why', (name, service) => diagnoseContainer(requireSpec(name).name, service));
   // Disk use and cleanup of the whole Docker engine.
@@ -1132,7 +1168,174 @@ function registerIpcHandlers() {
   handle('project:volumes', async (name) => {
     const spec = requireSpec(name);
     const existing = await projectVolumeNames(spec.name);
-    return describeVolumes(configForPorts(spec), spec.name, existing, []);
+    const described = describeVolumes(configForPorts(spec), spec.name, existing, []);
+    // A compose project's volumes come from its own file: list the ones Docker has.
+    const known = new Set(described.volumes.map((v) => v.name));
+    for (const volume of existing) {
+      if (known.has(volume)) continue;
+      const short = volume.slice(composeProject(spec.name).length + 1);
+      described.volumes.push({
+        name: volume, service: short, volume: short, target: '', kind: 'data', label: 'Compose volume',
+        note: 'A volume from your compose file.', exists: true, bytes: null,
+      });
+    }
+    return described;
+  });
+
+  // ---------- Volume backups: .tar.gz files in Documents/ProjectDockHub backups/<project> ----------
+
+  // Only volumes that are this project's and exist now can be backed up or restored from its tab.
+  async function assertOwnVolume(spec, volume) {
+    if (!(await projectVolumeNames(spec.name)).includes(volume)) {
+      throw new Error(`${volume} is not a volume of ${spec.name} (start the project once to create it)`);
+    }
+    return volume;
+  }
+
+  // One backup or restore per volume at a time.
+  const volumeJobs = new Set();
+  async function volumeJob(volume, fn) {
+    if (volumeJobs.has(volume)) throw new Error(`${volume} is already being backed up or restored`);
+    volumeJobs.add(volume);
+    try {
+      return await fn();
+    } finally {
+      volumeJobs.delete(volume);
+    }
+  }
+
+  function backupProgress(name, volume, op) {
+    return (p) => sendToRenderer('backup:progress', { name, volume, op, ...p });
+  }
+
+  async function backupInto(name, volume, dir) {
+    await volumeBackup.ensureHelper();
+    const res = await volumeBackup.backupVolume({ volume, dir, onProgress: backupProgress(name, volume, 'backup') });
+    return { file: path.basename(res.file), bytes: res.bytes, files: res.files, dir };
+  }
+
+  async function restoreInto(spec, volume, file) {
+    const users = await volumeBackup.runningUsers(volume);
+    if (users.length > 0) {
+      throw new Error(`Stop ${spec.name} first: ${users.join(', ')} ${users.length === 1 ? 'uses' : 'use'} this volume.`);
+    }
+    await volumeBackup.ensureHelper();
+    return volumeBackup.restoreVolume({ volume, file, onProgress: backupProgress(spec.name, volume, 'restore') });
+  }
+
+  // Deletes one volume; the next start of the project creates it again, empty.
+  handle('volume:remove', async (name, volume) => {
+    const spec = requireSpec(name);
+    await assertOwnVolume(spec, volume);
+    return volumeJob(volume, () => removeProjectVolume(spec.name, volume));
+  });
+
+  // ---------- Clean up Docker: what Docker keeps for one project, the project itself stays ----------
+
+  // What a clean-up would remove, with sizes, for the question before it runs.
+  async function purgePlan(spec) {
+    const existing = await projectVolumeNames(spec.name);
+    const kinds = new Map(describeVolumes(configForPorts(spec), spec.name, existing, []).volumes.map((v) => [v.name, v.kind]));
+    let sizes = new Map();
+    try {
+      sizes = new Map((await projectDisk(spec.name)).volumes.map((v) => [v.name, v.bytes]));
+    } catch (err) {
+      // Sizes are only shown; the clean-up works without them.
+    }
+    // Volumes of a user's own compose file are treated as data: the app cannot tell what is in them.
+    const volumes = existing.map((name) => ({ name, kind: kinds.get(name) || 'data', bytes: sizes.get(name) || 0 }));
+    const wanted = [];
+    if (spec.stack === 'laravel') wanted.push(naming.phpImage(spec.name));
+    if (spec.stack === 'compose') for (const svc of spec.services || []) if (svc.build && svc.image) wanted.push(svc.image);
+    const images = [];
+    for (const image of wanted) {
+      const res = await runDocker(['image', 'inspect', '--format', '{{.Size}}', image]);
+      if (res.ok) images.push({ name: image, bytes: Number(res.stdout.trim()) || 0 });
+    }
+    return {
+      containers: (await listContainers(spec.name)).length,
+      images,
+      cache: volumes.filter((v) => v.kind !== 'data'),
+      data: volumes.filter((v) => v.kind === 'data'),
+    };
+  }
+
+  handle('project:purgePlan', (name) => purgePlan(requireSpec(name)));
+  handle('project:purge', async (name, options) => {
+    const spec = requireSpec(name);
+    const removeData = Boolean(options && options.removeData === true);
+    const plan = await purgePlan(spec);
+    if (spec.stack === 'compose' && fs.existsSync(userCompose.composeFilePath(spec))) {
+      const override = userCompose.overridePath(dataDir(), spec.name);
+      const args = [...userCompose.composeArgsFor(spec, fs.existsSync(override) ? override : null), 'down', '--remove-orphans', '--rmi', 'local'];
+      if (removeData) args.push('-v');
+      await runDocker(args, { timeout: 180000 });
+    }
+    const volumes = [...plan.cache, ...(removeData ? plan.data : [])];
+    const res = await purgeProject(spec.name, { volumes: volumes.map((v) => v.name), images: plan.images.map((i) => i.name) });
+    projects.clearAssignments(spec.name);
+    const freed = [...volumes.filter((v) => res.volumes.includes(v.name)), ...plan.images.filter((i) => res.images.includes(i.name))]
+      .reduce((sum, item) => sum + item.bytes, 0);
+    return { ...res, freed, keptData: removeData ? [] : plan.data.map((v) => v.name) };
+  });
+
+  handle('backup:list', (name) => {
+    const spec = requireSpec(name);
+    const dir = projectBackupsDir(spec.name);
+    return { dir, backups: volumeBackup.listBackups(dir) };
+  });
+  handle('backup:create', async (name, volume) => {
+    const spec = requireSpec(name);
+    await assertOwnVolume(spec, volume);
+    return volumeJob(volume, () => backupInto(spec.name, volume, projectBackupsDir(spec.name)));
+  });
+  handle('backup:restore', async (name, volume, file) => {
+    const spec = requireSpec(name);
+    await assertOwnVolume(spec, volume);
+    const full = volumeBackup.backupPath(projectBackupsDir(spec.name), file);
+    return volumeJob(volume, () => restoreInto(spec, volume, full));
+  });
+  // A backup from somewhere else (another computer). The file is picked here, so the window never passes a path:
+  // it gets a one-time id, and restores with it after it stopped the project.
+  const pickedBackups = new Map();
+  handle('backup:pickFile', async (name) => {
+    const spec = requireSpec(name);
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Choose a volume backup',
+      defaultPath: projectBackupsDir(spec.name),
+      filters: [{ name: 'Volume backups', extensions: ['gz', 'tgz'] }],
+      properties: ['openFile'],
+    });
+    if (res.canceled || res.filePaths.length === 0) return { canceled: true };
+    const id = crypto.randomBytes(12).toString('hex');
+    pickedBackups.set(id, { name: spec.name, file: res.filePaths[0] });
+    return { id, fileName: path.basename(res.filePaths[0]) };
+  });
+  handle('backup:restorePicked', async (name, volume, id) => {
+    const spec = requireSpec(name);
+    await assertOwnVolume(spec, volume);
+    const picked = pickedBackups.get(id);
+    if (!picked || picked.name !== spec.name) throw new Error('Choose the backup file again');
+    pickedBackups.delete(id);
+    return volumeJob(volume, () => restoreInto(spec, volume, picked.file));
+  });
+  handle('backup:delete', (name, file) => {
+    const spec = requireSpec(name);
+    fs.rmSync(volumeBackup.backupPath(projectBackupsDir(spec.name), file));
+    return { ok: true };
+  });
+  handle('backup:openFolder', async (name) => {
+    const dir = name ? projectBackupsDir(requireSpec(name).name) : backupsRoot();
+    fs.mkdirSync(dir, { recursive: true });
+    const error = await shell.openPath(dir);
+    if (error) throw new Error(error);
+    return { ok: true };
+  });
+  // From the Disk & cleanup page: an unused volume, before it is removed. Backing up only reads it.
+  handle('backup:unused', async (volume) => {
+    if (typeof volume !== 'string' || !(await volumeBackup.volumeExists(volume))) throw new Error('Invalid volume');
+    const dir = path.join(backupsRoot(), 'unused-volumes');
+    return volumeJob(volume, () => backupInto('', volume, dir));
   });
   handle('project:shell', (name, service) => {
     const spec = requireSpec(name);

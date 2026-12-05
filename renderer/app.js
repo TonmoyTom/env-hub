@@ -501,6 +501,14 @@ function paintNote(box, name) {
   close.title = 'Remove this message';
   close.setAttribute('aria-label', 'Remove this message');
   close.innerHTML = CROSS_ICON;
+  // The Projects table is drawn again often (Docker events, refreshes). A redraw between pressing and releasing the
+  // mouse replaces this button, and the browser then sends no click. So the mouse closes on press; click stays for
+  // the keyboard (Enter / Space).
+  close.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    clearNote(name);
+  });
   close.addEventListener('click', () => clearNote(name));
   box.append(text, close);
 }
@@ -595,6 +603,89 @@ async function toggleService(projectName, serviceName, running, button) {
   scheduleRefreshContainers();
   refreshProjectCache(projectName, 300);
   button.disabled = false;
+}
+
+// "Clean up Docker": everything Docker keeps for one project goes (containers, built image, package volumes, and
+// the data volumes only when the user ticks it). The project, its folder and its settings stay.
+function sizeList(items) {
+  return items.map((item) => `${item.name} (${formatBytes(item.bytes)})`).join(', ');
+}
+
+async function cleanUpDocker(name) {
+  if (!name) return;
+  setActionStatus(`Reading what Docker keeps for ${name}...`, name, 'busy');
+  let plan;
+  try {
+    plan = await window.envhub.purgePlan(name);
+  } catch (err) {
+    setActionStatus(`Could not read what Docker keeps for ${name}: ${ipcMessage(err)}`, name, 'error');
+    return;
+  }
+  setActionStatus('', name);
+  if (!plan.containers && !plan.images.length && !plan.cache.length && !plan.data.length) {
+    setActionStatus(`Docker keeps nothing for ${name}: there is nothing to clean up.`, name, 'ok');
+    return;
+  }
+  const total = [...plan.images, ...plan.cache].reduce((sum, item) => sum + item.bytes, 0);
+  const lines = [];
+  if (plan.containers) lines.push(`Containers: ${plan.containers}. They are made again on the next start.`);
+  if (plan.images.length) lines.push(`Built image: ${sizeList(plan.images)}. Built again on the next start (a few minutes).`);
+  if (plan.cache.length) lines.push(`Installed packages: ${sizeList(plan.cache)}. Installed again on the next start.`);
+  if (plan.data.length) lines.push(`Data, kept unless you tick the box: ${sizeList(plan.data)}.`);
+  const dataBytes = plan.data.reduce((sum, item) => sum + item.bytes, 0);
+  const answer = await confirmDialog({
+    title: `Clean up Docker for ${name}?`,
+    body: `${lines.join('\n\n')}\n\nAbout ${formatBytes(total)} is freed. The project, its folder and its settings stay.`,
+    okLabel: 'Clean up',
+    checkLabel: plan.data.length ? `Also delete the data (${formatBytes(dataBytes)}): the database starts empty` : '',
+    checked: false,
+  });
+  const ok = typeof answer === 'object' ? answer.ok : answer;
+  if (!ok) return;
+  const removeData = typeof answer === 'object' && answer.checked;
+  if (removeData) {
+    const sure = await confirmDialog({
+      title: 'Delete the data too?',
+      body: `${plan.data.map((v) => v.name).join(', ')}\n\nThe database and other stored data are deleted for good. To keep a copy, cancel and use "Back up" in the Volumes tab first.`,
+      okLabel: 'Delete the data too',
+    });
+    if (!sure) return;
+  }
+  setActionStatus(`Cleaning up Docker for ${name}...`, name, 'busy');
+  try {
+    const res = await window.envhub.purgeProject(name, { removeData });
+    const parts = [`${res.containers} container${res.containers === 1 ? '' : 's'}`];
+    if (res.images.length) parts.push(`${res.images.length} image${res.images.length === 1 ? '' : 's'}`);
+    if (res.volumes.length) parts.push(`${res.volumes.length} volume${res.volumes.length === 1 ? '' : 's'}`);
+    const kept = res.keptData.length ? ` Data kept: ${res.keptData.join(', ')}.` : '';
+    const failed = res.failed.length ? ` Not removed: ${res.failed.join('; ')}.` : '';
+    setActionStatus(`Docker clean-up of ${name}: removed ${parts.join(', ')}; ${formatBytes(res.freed)} freed.${kept} Start the project to build it again.${failed}`, name, res.ok ? 'ok' : 'warn');
+  } catch (err) {
+    setActionStatus(`Could not clean up ${name}: ${ipcMessage(err)}`, name, 'error');
+  }
+  await loadProjects();
+  scheduleRefreshContainers();
+  if (volumesName === name && !el.volumesCard.hidden) showVolumes(name);
+}
+
+// "Fix Laravel storage & caches": makes the missing folders, removes old caches, and (when the project runs)
+// runs php artisan optimize:clear in the php container. Returns true when it worked.
+async function fixLaravel(name) {
+  setActionStatus(`Fixing the Laravel storage folders of ${name}...`, name, 'busy');
+  try {
+    const res = await window.envhub.laravelRepair(name);
+    const parts = [];
+    if (res.created.length) parts.push(`made ${res.created.join(', ')}`);
+    if (res.removed.length) parts.push(`removed the old cache ${res.removed.map((f) => f.split('/').pop()).join(', ')}`);
+    if (res.ran) parts.push(res.ok ? 'ran php artisan optimize:clear' : `php artisan optimize:clear failed: ${res.error}`);
+    else parts.push('start the project to run php artisan optimize:clear too');
+    const text = `Laravel storage of ${name}: ${parts.join('; ')}.`;
+    setActionStatus(text, name, res.ok ? 'ok' : 'error');
+    return res.ok;
+  } catch (err) {
+    setActionStatus(`Could not fix the Laravel storage of ${name}: ${ipcMessage(err)}`, name, 'error');
+    return false;
+  }
 }
 
 async function runProjectAction(label, method, name, texts = {}) {
@@ -789,7 +880,8 @@ function askDeleteProject(project) {
 
 // A plain yes / no question in the same in-page dialog. Resolves true or false.
 // `cancelLabel` and `okClass` change the two buttons for this question only (a choice instead of a delete).
-function confirmDialog({ title, body, okLabel, cancelLabel = '', okClass = '' }) {
+// With `checkLabel` a tick box is shown under the text, and the answer is { ok, checked } instead of true / false.
+function confirmDialog({ title, body, okLabel, cancelLabel = '', okClass = '', checkLabel = '', checked = false }) {
   return new Promise((resolve) => {
     const modal = byId('confirm-modal');
     const ok = byId('confirm-ok');
@@ -807,8 +899,18 @@ function confirmDialog({ title, body, okLabel, cancelLabel = '', okClass = '' })
       para.textContent = part;
       box.appendChild(para);
     }
+    let tick = null;
+    if (checkLabel) {
+      const label = makeElement('label', 'check-inline confirm-check');
+      tick = document.createElement('input');
+      tick.type = 'checkbox';
+      tick.checked = checked;
+      label.append(tick, ` ${checkLabel}`);
+      box.appendChild(label);
+    }
     ok.textContent = okLabel;
-    const finish = (value) => {
+    const finish = (answer) => {
+      const value = checkLabel ? { ok: answer, checked: Boolean(tick && tick.checked) } : answer;
       modal.hidden = true;
       ok.textContent = before;
       cancel.textContent = beforeCancel;
@@ -1528,12 +1630,20 @@ function fillProjectMenu(menu, project) {
   menuItem(menu, 'key', 'Credentials & .env', () => openDetailTab(project.name, 'credentials'));
   menuItem(menu, 'link', 'Links & commands', () => openDetailTab(project.name, 'services'));
   if (project.editable) menuItem(menu, 'sliders', 'Edit services', () => openDetailTab(project.name, 'settings'));
+  if (project.stack === 'laravel') {
+    menuItem(menu, 'restart', 'Fix Laravel storage & caches', () => fixLaravel(project.name), {
+      title: 'Makes the missing storage/ and bootstrap/cache folders, removes old caches and runs php artisan optimize:clear. Fixes "View path not found".',
+    });
+  }
   if (['nestjs', 'nextjs', 'vue', 'nuxt'].includes(project.stack)) {
     menuItem(menu, 'package', 'Packages for editor', () => runProjectAction('Install packages', 'installPackages', project.name, EDITOR_PACKAGES_TEXT), {
       title: 'Installs node_modules into the project folder so VS Code can find the types. The app itself keeps its own fast copy in Docker.',
     });
   }
   menuSeparator(menu);
+  menuItem(menu, 'package', 'Clean up Docker...', () => cleanUpDocker(project.name), {
+    title: 'Removes the containers, the built image and the installed packages of this project. The project stays.',
+  });
   menuItem(menu, 'trash', 'Delete project...', () => startDeleteProject(project.name), { danger: true });
 }
 
@@ -1828,7 +1938,7 @@ async function showWhy(project, service) {
 
 // ---------- Disk & cleanup: docker system df and prune, for the whole Docker engine ----------
 
-const cleanupView = { usage: null, volumes: [], selected: new Set(), busy: false, loadedAt: 0, running: null };
+const cleanupView = { usage: null, volumes: [], selected: new Set(), busy: false, loadedAt: 0, running: null, backingUp: null };
 
 // One card per kind. Each button is a fixed prune kind in main/docker/cleanup.js; the text says what goes.
 const DU_CARDS = [
@@ -1974,6 +2084,7 @@ function paintUnusedVolumes() {
     body.appendChild(row);
   }
   const picked = list.filter((v) => cleanupView.selected.has(v.name));
+  byId('vol-backup').disabled = picked.length === 0 || cleanupView.busy;
   const button = byId('vol-remove');
   button.disabled = picked.length === 0 || cleanupView.busy;
   button.textContent = picked.length ? `Remove ${picked.length} selected (${formatBytes(picked.reduce((sum, v) => sum + v.size, 0))})` : 'Remove selected';
@@ -2168,6 +2279,7 @@ function bindCleanupPage() {
   });
   byId('cleanup-refresh').addEventListener('click', () => refreshCleanup());
   byId('vol-remove').addEventListener('click', removeSelectedVolumes);
+  byId('vol-backup').addEventListener('click', backupSelectedUnused);
   byId('vol-all').addEventListener('change', (event) => {
     cleanupView.selected.clear();
     if (event.target.checked) for (const v of cleanupView.volumes) cleanupView.selected.add(v.name);
@@ -2767,6 +2879,7 @@ function bindProjectsPage() {
   byId('detail-restart').addEventListener('click', () => runProjectAction('Restart', 'restartProject', detailState.name));
   byId('detail-delete').addEventListener('click', () => startDeleteProject(detailState.name));
   byId('edit-delete').addEventListener('click', () => startDeleteProject(editState.name || detailState.name));
+  byId('edit-purge').addEventListener('click', () => cleanUpDocker(editState.name || detailState.name));
   for (const tab of document.querySelectorAll('.tab[data-tab]')) {
     tab.addEventListener('click', () => setDetailTab(tab.dataset.tab));
   }
@@ -3366,7 +3479,26 @@ function paintLogChips() {
   }
 }
 
+// Laravel's own words when its storage folders are missing or not writable (same list as main/project/laravel-repair.js).
+const LARAVEL_STORAGE_PROBLEMS = [
+  /View path not found/i,
+  /Please provide a valid cache path/i,
+  /storage[\\/]logs[\\/]laravel\.log" could not be opened/i,
+  /bootstrap[\\/]cache directory must be present and writable/i,
+  /(failed to open stream|Failed to open stream): (Permission denied|No such file or directory)[^\n]*storage[\\/]/i,
+  /file_put_contents\([^)]*storage[\\/]framework/i,
+];
+
+function syncLaravelFixBanner() {
+  const project = projectsView.list.find((p) => p.name === logView.name);
+  const recent = logView.entries.filter((e) => logView.clearedAt === null || (e.at !== null && e.at > logView.clearedAt));
+  const hit = Boolean(project && project.stack === 'laravel')
+    && recent.some((e) => LARAVEL_STORAGE_PROBLEMS.some((re) => re.test(e.text)));
+  byId('lv-fix').hidden = !hit;
+}
+
 function paintLogView() {
+  syncLaravelFixBanner();
   const body = byId('lv-body');
   const needle = logView.query.trim().toLowerCase();
   const shown = logView.entries.filter((e) => {
@@ -3470,6 +3602,15 @@ function bindLogView() {
     paintLogView();
   });
   byId('lv-refresh').addEventListener('click', refreshLogView);
+  byId('lv-fix-btn').addEventListener('click', async () => {
+    const ok = await fixLaravel(logView.name);
+    // The old error lines stay in the log; hide them, so the banner only comes back for a new error.
+    if (ok) {
+      const last = logView.entries.filter((e) => e.at !== null).pop();
+      logView.clearedAt = last ? last.at : Date.now();
+      paintLogView();
+    }
+  });
   byId('lv-copy').addEventListener('click', (event) => {
     const text = [...byId('lv-body').querySelectorAll('.lv-line:not(.lv-cursor)')].map((row) => [...row.children].slice(1).map((c) => c.textContent).join('  ')).join('\n');
     copyWithFeedback(text, event.currentTarget);
@@ -3797,6 +3938,413 @@ function setDetailTab(tab) {
   if (project && project.editable && tab !== 'settings') openEdit(name, false);
 }
 
+// ---------- Volume backups (Volumes tab, and unused volumes on the Disk & cleanup page) ----------
+// Files go to Documents\ProjectDockHub backups\<project>. A database volume is backed up and restored with the
+// project stopped (a copy of files a database is writing can be broken); the project is started again after.
+
+const backupView = { name: '', dir: '', backups: [], volumes: [], jobs: new Map() };
+
+function backupNote(text, kind = '') {
+  if (el.volumesBody.querySelector('#vb-note')) setNote('vb-note', text, kind);
+}
+
+function backupWhen(iso) {
+  const d = new Date(iso);
+  return `${d.toLocaleDateString()} ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+}
+
+// The volume a backup goes back into: the same name, or the volume of this project that has the same
+// service and volume part (a backup made before the name prefix changed: envhub-shop-mysql-data -> projectdockhub-shop-mysql-data).
+function restoreTarget(name, backupVolumeName) {
+  const own = backupView.volumes.filter((v) => v.exists);
+  const same = own.find((v) => v.name === backupVolumeName);
+  if (same) return same;
+  for (const sep of [`-${name}-`, `-${name}_`]) {
+    const at = backupVolumeName.indexOf(sep);
+    if (at < 0) continue;
+    const tail = backupVolumeName.slice(at + sep.length);
+    const hit = own.find((v) => v.name.endsWith(`${sep}${tail}`));
+    if (hit) return hit;
+  }
+  return null;
+}
+
+// The progress strip on one volume card. Made once and then updated, so the moving bar does not start over.
+function paintBackupJob(volume) {
+  const box = [...el.volumesBody.querySelectorAll('[data-vjob]')].find((node) => node.dataset.vjob === volume);
+  if (!box) return;
+  const job = backupView.jobs.get(volume);
+  box.hidden = !job;
+  if (!job) return;
+  if (!box.firstChild) {
+    const track = makeElement('div', 'du-ptrack');
+    track.setAttribute('role', 'progressbar');
+    track.appendChild(makeElement('span', ''));
+    box.append(track, makeElement('p', 'du-ptext'));
+  }
+  const track = box.querySelector('.du-ptrack');
+  const fill = track.querySelector('span');
+  let fraction = null;
+  let text = job.stage || '';
+  if (!job.stage && job.op === 'backup') {
+    fraction = job.total ? Math.min(1, job.files / job.total) : null;
+    text = `Backing up · ${job.total ? `${job.files} of ${job.total} files · ` : ''}${formatBytes(job.bytes || 0)} written`;
+  } else if (!job.stage && job.op === 'restore') {
+    fraction = job.total ? Math.min(1, job.bytes / job.total) : null;
+    text = `Restoring · ${formatBytes(job.bytes || 0)} of ${formatBytes(job.total || 0)}`;
+  }
+  track.classList.toggle('indeterminate', fraction === null);
+  track.setAttribute('aria-label', text);
+  if (fraction === null) {
+    fill.style.width = '';
+    track.removeAttribute('aria-valuenow');
+  } else {
+    fill.style.width = `${Math.max(3, Math.round(fraction * 100))}%`;
+    track.setAttribute('aria-valuenow', String(Math.round(fraction * 100)));
+  }
+  box.querySelector('.du-ptext').textContent = fraction === null ? text : `${text} · ${Math.round(fraction * 100)}%`;
+}
+
+function setBackupJob(volume, job) {
+  if (job) backupView.jobs.set(volume, job);
+  else backupView.jobs.delete(volume);
+  paintBackupJob(volume);
+  for (const button of el.volumesBody.querySelectorAll('[data-vbusy]')) button.disabled = backupView.jobs.size > 0;
+}
+
+function paintBackups(name) {
+  const body = el.volumesBody.querySelector('#vb-list');
+  if (!body || backupView.name !== name) return;
+  body.textContent = '';
+  setText('vb-dir', backupView.dir);
+  if (!backupView.backups.length) {
+    const row = makeElement('tr', 'empty-row');
+    const cell = td('muted');
+    cell.colSpan = 4;
+    cell.textContent = 'No backups yet. "Back up" on a volume saves one here.';
+    row.appendChild(cell);
+    body.appendChild(row);
+    return;
+  }
+  for (const b of backupView.backups) {
+    const row = makeElement('tr', 'trow');
+    const vol = td('mono vol-name');
+    vol.textContent = b.volume;
+    vol.title = b.file;
+    const when = td('');
+    when.textContent = backupWhen(b.at);
+    const size = td('num mono');
+    size.textContent = formatBytes(b.bytes);
+    const actions = td('col-actions');
+    const wrap = makeElement('div', 'row-actions');
+    const target = restoreTarget(name, b.volume);
+    const restore = addButton(wrap, 'Restore', () => restoreVolumeBackup(name, target, { file: b.file, label: backupWhen(b.at) }));
+    restore.classList.add('btn-xs');
+    restore.dataset.vbusy = 'true';
+    restore.disabled = !target || backupView.jobs.size > 0;
+    restore.title = target ? `Put this backup back into ${target.name}` : 'This project has no such volume now. Start the project once to create it.';
+    const remove = addButton(wrap, 'Delete', async () => {
+      const ok = await confirmDialog({ title: 'Delete this backup?', body: `${b.file}\n\nThe file is deleted from the backups folder.`, okLabel: 'Delete backup' });
+      if (!ok) return;
+      try {
+        await window.envhub.backupDelete(name, b.file);
+      } catch (err) {
+        backupNote(`Could not delete: ${ipcMessage(err)}`, 'error');
+      }
+      loadBackups(name);
+    });
+    remove.classList.add('btn-xs', 'danger-outline');
+    actions.appendChild(wrap);
+    row.append(vol, when, size, actions);
+    body.appendChild(row);
+  }
+}
+
+async function loadBackups(name) {
+  try {
+    const res = await window.envhub.backupList(name);
+    if (volumesName !== name) return;
+    backupView.dir = res.dir;
+    backupView.backups = res.backups;
+  } catch (err) {
+    backupView.backups = [];
+    backupNote(`Could not read the backups: ${ipcMessage(err)}`, 'error');
+  }
+  paintBackups(name);
+}
+
+// The Backups panel under the volume cards.
+function backupsPanel(name, data) {
+  const panel = makeElement('section', 'panel vb-panel');
+  const head = makeElement('div', 'panel-head');
+  const text = makeElement('div', 'panel-head-text');
+  const title = makeElement('h2', 'panel-title');
+  title.textContent = 'Backups';
+  const note = makeElement('p', '');
+  note.append('Saved as .tar.gz files in ');
+  const dir = makeElement('span', 'mono');
+  dir.id = 'vb-dir';
+  dir.textContent = backupView.dir || 'Documents\\ProjectDockHub backups';
+  note.append(dir, '. Copy them to another computer and use "Restore from a file" there.');
+  text.append(title, note);
+  head.appendChild(text);
+  const buttons = makeElement('div', 'row-actions');
+  const all = addButton(buttons, 'Back up all volumes', () => backupVolumes(name, data.volumes.filter((v) => v.exists)));
+  all.classList.add('btn-sm');
+  all.dataset.vbusy = 'true';
+  all.disabled = !data.volumes.some((v) => v.exists) || backupView.jobs.size > 0;
+  const open = addButton(buttons, 'Open folder', () => window.envhub.backupOpenFolder(name).catch((err) => backupNote(ipcMessage(err), 'error')));
+  open.classList.add('btn-sm');
+  head.appendChild(buttons);
+  const line = makeElement('div', 'note-line');
+  line.id = 'vb-note';
+  line.setAttribute('role', 'status');
+  line.hidden = true;
+  const lineText = makeElement('span', 'note-text');
+  const close = makeElement('button', 'note-close');
+  close.type = 'button';
+  close.setAttribute('aria-label', 'Close message');
+  close.title = 'Close';
+  close.textContent = '×';
+  line.append(lineText, close);
+  const scroll = makeElement('div', 'table-scroll');
+  const table = makeElement('table', 'dtable vtable');
+  const thead = makeElement('thead', '');
+  const hr = makeElement('tr', '');
+  for (const [label, cls] of [['Volume', ''], ['Saved', ''], ['Size', 'num'], ['', 'col-actions']]) {
+    const th = makeElement('th', cls);
+    th.textContent = label;
+    hr.appendChild(th);
+  }
+  thead.appendChild(hr);
+  const tbody = makeElement('tbody', '');
+  tbody.id = 'vb-list';
+  table.append(thead, tbody);
+  scroll.appendChild(table);
+  panel.append(head, line, scroll);
+  return panel;
+}
+
+// Stops the project when a database volume is touched while it runs, does the work, and starts it again
+// (also when the work failed, so the project is never left stopped by a backup).
+async function withProjectStopped(name, needStop, work) {
+  const project = projectsView.list.find((p) => p.name === name);
+  if (!needStop || !(project && isRunningProject(project))) return { result: await work(), restarted: false };
+  backupNote(`Stopping ${name}...`);
+  const stopped = await window.envhub.stopProject(name);
+  if (stopped && stopped.ok === false) throw new Error(`Could not stop ${name}: ${lastLines(stopped.stderr) || 'unknown error'}`);
+  let result;
+  let failure = null;
+  try {
+    result = await work();
+  } catch (err) {
+    failure = err;
+  }
+  backupNote(`Starting ${name} again...`);
+  try {
+    const res = await window.envhub.startProject(name);
+    if (res && res.ok === false) addNotification({ project: name, text: `${name} did not start again after the backup: ${lastLines(res.stderr)}`, kind: 'error' });
+  } catch (err) {
+    addNotification({ project: name, text: `${name} did not start again after the backup: ${ipcMessage(err)}`, kind: 'error' });
+  }
+  await loadProjects();
+  scheduleRefreshContainers();
+  if (failure) throw failure;
+  return { result, restarted: true };
+}
+
+async function backupVolumes(name, volumes) {
+  if (!volumes.length || backupView.jobs.size > 0) return;
+  const project = projectsView.list.find((p) => p.name === name);
+  const running = Boolean(project && isRunningProject(project));
+  const needStop = volumes.some((v) => v.kind === 'data');
+  if (running && needStop) {
+    const ok = await confirmDialog({
+      title: `Stop ${name} during the backup?`,
+      body: 'A database writes to its files all the time, so a copy taken while it runs can be broken.\n\nProjectDockHub stops the project, saves the backup and starts it again. This usually takes under a minute.',
+      okLabel: 'Stop, back up, start again',
+      okClass: 'primary',
+    });
+    if (!ok) return;
+  }
+  for (const v of volumes) setBackupJob(v.name, { op: 'backup', stage: 'Waiting' });
+  const done = [];
+  const failed = [];
+  try {
+    await withProjectStopped(name, needStop, async () => {
+      for (const v of volumes) {
+        setBackupJob(v.name, { op: 'backup', stage: 'Starting the backup' });
+        backupNote(`Backing up ${v.name}...`);
+        try {
+          done.push(await window.envhub.backupCreate(name, v.name));
+        } catch (err) {
+          failed.push(`${v.name}: ${ipcMessage(err)}`);
+        }
+        setBackupJob(v.name, null);
+      }
+    });
+  } catch (err) {
+    failed.push(ipcMessage(err));
+  }
+  for (const v of volumes) setBackupJob(v.name, null);
+  const bytes = done.reduce((sum, r) => sum + r.bytes, 0);
+  const text = done.length
+    ? `Backed up ${done.length} volume${done.length === 1 ? '' : 's'} (${formatBytes(bytes)}).${failed.length ? ` Failed: ${failed.join('; ')}` : ''}`
+    : `The backup failed: ${failed.join('; ')}`;
+  backupNote(text, failed.length ? 'error' : 'ok');
+  addNotification({ project: name, text, kind: failed.length ? 'error' : 'info' });
+  loadBackups(name);
+}
+
+// `from.file`: a backup in the project's folder. Without it, the user picks a file (before anything stops).
+async function restoreVolumeBackup(name, volume, from = {}) {
+  if (!volume || backupView.jobs.size > 0) return;
+  let picked = null;
+  if (!from.file) {
+    try {
+      picked = await window.envhub.backupPickFile(name);
+    } catch (err) {
+      backupNote(ipcMessage(err), 'error');
+      return;
+    }
+    if (!picked || picked.canceled) return;
+  }
+  const project = projectsView.list.find((p) => p.name === name);
+  const running = Boolean(project && isRunningProject(project));
+  const what = from.file ? `the backup from ${from.label}` : picked.fileName;
+  const ok = await confirmDialog({
+    title: `Restore ${volume.service || volume.name}?`,
+    body: `Everything now in ${volume.name} is replaced by ${what}.${running ? `\n\n${name} is stopped for the restore and started again after.` : ''}\n\nIf you might need the current data, back it up first. A broken backup file changes nothing.`,
+    okLabel: 'Restore',
+  });
+  if (!ok) return;
+  setBackupJob(volume.name, { op: 'restore', stage: running ? `Stopping ${name}` : 'Starting the restore' });
+  try {
+    await withProjectStopped(name, true, async () => {
+      setBackupJob(volume.name, { op: 'restore', stage: 'Starting the restore' });
+      backupNote(`Restoring ${volume.name}...`);
+      if (from.file) await window.envhub.backupRestore(name, volume.name, from.file);
+      else await window.envhub.backupRestorePicked(name, volume.name, picked.id);
+    });
+    const text = `${volume.name} restored from ${what}.`;
+    backupNote(text, 'ok');
+    addNotification({ project: name, text, kind: 'info' });
+  } catch (err) {
+    backupNote(`Restore failed: ${ipcMessage(err)}`, 'error');
+  }
+  setBackupJob(volume.name, null);
+  fillVolumeSizes(name);
+}
+
+// Starts the project (again), which creates every missing volume, empty. A running project is applied, so
+// Docker also makes the containers that were removed with the volume.
+async function createVolumes(name) {
+  const project = projectsView.list.find((p) => p.name === name);
+  const running = Boolean(project && isRunningProject(project));
+  backupNote(`Starting ${name}, the missing volumes are created...`);
+  for (const button of el.volumesBody.querySelectorAll('[data-vbusy]')) button.disabled = true;
+  let text = '';
+  let kind = 'ok';
+  try {
+    const res = await window.envhub.startProject(name, running ? { apply: true } : null);
+    if (res && res.ok === false) {
+      text = `Could not start ${name}: ${lastLines(res.stderr) || 'unknown error'}`;
+      kind = 'error';
+    } else {
+      text = `${name} is running; its volumes are created.`;
+    }
+  } catch (err) {
+    text = `Could not start ${name}: ${ipcMessage(err)}`;
+    kind = 'error';
+  }
+  await loadProjects();
+  scheduleRefreshContainers();
+  await showVolumes(name);
+  backupNote(text, kind);
+}
+
+// Deletes a volume and lets the project create it again, empty: a fresh database, or packages installed again.
+// A running project is stopped for it and started again, which creates the volume at once.
+async function deleteVolume(name, v) {
+  if (backupView.jobs.size > 0) return;
+  const project = projectsView.list.find((p) => p.name === name);
+  const running = Boolean(project && isRunningProject(project));
+  const isData = v.kind === 'data';
+  const after = isData
+    ? `${v.service} starts again with an empty database (the password stays the same; the app's tables have to be made again, for example with php artisan migrate).`
+    : 'The packages in it are installed again on the next start, which takes a little longer once.';
+  const answer = await confirmDialog({
+    title: `Delete ${v.service} · ${v.label}?`,
+    body: `${v.name} is deleted with everything in it.\n\n${after}\n\n${running ? `${name} is stopped, and started again, which creates the volume new.` : `It is created again, empty, when ${name} starts.`}`,
+    okLabel: running ? 'Delete and create again' : 'Delete volume',
+    checkLabel: 'Back up the volume first',
+    checked: isData,
+  });
+  if (!answer.ok) return;
+  let text = '';
+  let kind = 'ok';
+  try {
+    await withProjectStopped(name, true, async () => {
+      if (answer.checked) {
+        setBackupJob(v.name, { op: 'backup', stage: 'Starting the backup' });
+        backupNote(`Backing up ${v.name}...`);
+        await window.envhub.backupCreate(name, v.name);
+      }
+      setBackupJob(v.name, { op: 'reset', stage: 'Deleting the volume' });
+      backupNote(`Deleting ${v.name}...`);
+      await window.envhub.volumeRemove(name, v.name);
+      if (running) setBackupJob(v.name, { op: 'reset', stage: `Starting ${name} again, the volume is created new` });
+    });
+    text = `${v.name} was deleted${answer.checked ? ' (backup saved)' : ''}. ${running ? 'The project started again with a new, empty volume.' : `It is created again, empty, when ${name} starts.`}`;
+  } catch (err) {
+    text = `Could not delete ${v.name}: ${ipcMessage(err)}`;
+    kind = 'error';
+  }
+  setBackupJob(v.name, null);
+  addNotification({ project: name, text, kind: kind === 'error' ? 'error' : 'info' });
+  // The cards are drawn again (the volume may be "Not created yet" now); the message goes on the new panel.
+  await showVolumes(name);
+  backupNote(text, kind);
+}
+
+function onBackupProgress(data) {
+  if (!data || !data.volume) return;
+  const job = backupView.jobs.get(data.volume);
+  if (job) {
+    Object.assign(job, { op: data.op, files: data.files, total: data.total, bytes: data.bytes, stage: '' });
+    paintBackupJob(data.volume);
+  }
+  if (cleanupView.backingUp && cleanupView.backingUp.volume === data.volume) {
+    const b = cleanupView.backingUp;
+    b.text = `${data.volume}: ${data.total ? `${data.files} of ${data.total} files · ` : ''}${formatBytes(data.bytes || 0)} written`;
+    setNote('cleanup-note', `Backing up ${b.index} of ${b.count}. ${b.text}`);
+  }
+}
+
+// Disk & cleanup page: back up the ticked unused volumes before removing them.
+async function backupSelectedUnused() {
+  const picked = cleanupView.volumes.filter((v) => cleanupView.selected.has(v.name));
+  if (!picked.length) return;
+  setCleanupBusy(true);
+  const done = [];
+  const failed = [];
+  for (let i = 0; i < picked.length; i += 1) {
+    cleanupView.backingUp = { volume: picked[i].name, index: i + 1, count: picked.length, text: '' };
+    setNote('cleanup-note', `Backing up ${i + 1} of ${picked.length}: ${picked[i].name}...`);
+    try {
+      done.push(await window.envhub.backupUnused(picked[i].name));
+    } catch (err) {
+      failed.push(`${picked[i].name}: ${ipcMessage(err)}`);
+    }
+  }
+  cleanupView.backingUp = null;
+  setCleanupBusy(false);
+  const where = done.length ? done[0].dir : '';
+  setNote('cleanup-note', done.length
+    ? `Backed up ${done.length} volume${done.length === 1 ? '' : 's'} (${formatBytes(done.reduce((s, r) => s + r.bytes, 0))}) to ${where}. You can remove them now.${failed.length ? ` Failed: ${failed.join('; ')}` : ''}`
+    : `The backup failed: ${failed.join('; ')}`, failed.length ? 'error' : 'ok');
+}
+
 // ---------- Volumes tab ----------
 
 let volumesName = '';
@@ -3843,6 +4391,12 @@ function volumeTile(label, value) {
 function renderVolumes(name, data) {
   const body = el.volumesBody;
   body.textContent = '';
+  if (backupView.name !== name) {
+    backupView.backups = [];
+    backupView.dir = '';
+  }
+  backupView.name = name;
+  backupView.volumes = data.volumes;
   const project = projectsView.list.find((p) => p.name === name);
   const running = Boolean(project && isRunningProject(project));
 
@@ -3921,17 +4475,53 @@ function renderVolumes(name, data) {
       shell.classList.add('btn-sm');
       shell.disabled = !running;
       if (!running) shell.title = 'Start the project to open a shell';
+      if (!v.exists) {
+        const create = addButton(foot, running ? 'Create now' : 'Start project to create it', () => createVolumes(name));
+        create.classList.add('btn-sm', 'primary');
+        create.dataset.vbusy = 'true';
+        create.disabled = backupView.jobs.size > 0;
+        create.title = 'Docker creates the volume, empty, when the project starts';
+        foot.insertBefore(create, shell);
+      }
+      if (v.exists) {
+        const backup = addButton(foot, 'Back up', () => backupVolumes(name, [v]));
+        backup.classList.add('btn-sm');
+        backup.dataset.vbusy = 'true';
+        backup.disabled = backupView.jobs.size > 0;
+        const restore = addButton(foot, 'Restore from a file...', () => restoreVolumeBackup(name, v));
+        restore.classList.add('btn-sm');
+        restore.dataset.vbusy = 'true';
+        restore.disabled = backupView.jobs.size > 0;
+        restore.title = 'Put a backup file (.tar.gz) back into this volume';
+        foot.insertBefore(backup, shell);
+        foot.insertBefore(restore, shell);
+        const remove = addButton(foot, 'Delete...', () => deleteVolume(name, v));
+        remove.classList.add('btn-sm', 'danger-outline');
+        remove.dataset.vbusy = 'true';
+        remove.disabled = backupView.jobs.size > 0;
+        remove.title = 'Delete this volume. The project creates it again, empty, when it starts.';
+      }
       foot.prepend(hint);
-      card.append(top, bar, volField('Volume name', v.name), volField('Inside the container', v.target), foot);
+      const job = makeElement('div', 'vjob');
+      job.dataset.vjob = v.name;
+      job.hidden = true;
+      card.append(top, bar, volField('Volume name', v.name), volField('Inside the container', v.target || '–'), job, foot);
       grid.appendChild(card);
     }
     body.appendChild(grid);
+    for (const v of data.volumes) paintBackupJob(v.name);
     const made = data.volumes.filter((v) => v.exists).length;
     if (made < data.volumes.length) {
       const hint = makeElement('p', 'muted small');
       hint.textContent = 'A volume is created the first time the project starts.';
       body.appendChild(hint);
     }
+  }
+
+  if (data.volumes.length > 0) {
+    body.appendChild(backupsPanel(name, data));
+    paintBackups(name);
+    loadBackups(name);
   }
 
   // Folders shared from this computer
@@ -5532,6 +6122,7 @@ function renderEdit(details) {
   el.editVendorVolume.checked = Boolean(details.php && details.php.vendorVolume);
   syncEditDbField();
 
+  renderRuntimeEdit(details);
   el.editPhp.hidden = !details.php;
   el.editRebuild.hidden = !details.php;
   el.editPhpNote.hidden = !(details.php && details.php.rebuildNeeded);
@@ -5549,11 +6140,141 @@ function renderEdit(details) {
       el.editPhpExt.appendChild(label);
     }
     el.editPhpIni.value = details.php.ini;
+    // PHP version: every version ProjectDockHub offers. Changing it rebuilds the PHP image on Save and apply.
+    const select = byId('edit-php-version');
+    select.textContent = '';
+    const offered = details.php.versions.includes(details.php.version) ? details.php.versions : [details.php.version, ...details.php.versions];
+    for (const v of [...offered].sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))) {
+      const option = document.createElement('option');
+      option.value = v;
+      option.textContent = `PHP ${v}${v === details.php.version ? ' (now)' : ''}`;
+      select.appendChild(option);
+    }
+    select.value = details.php.version;
+    select.dataset.saved = details.php.version;
+    select.dataset.composer = details.php.composerPhp || '';
+    setText('edit-php-version-now', details.php.composerPhp ? `composer.json asks for PHP ${details.php.composerPhp}` : '');
+    syncPhpVersionNote();
   }
 
   el.editExtras.textContent = '';
   for (const extra of details.extras) addServiceRow(extra, '', el.editExtras);
   el.editApply.textContent = editState.running ? 'Save and apply' : 'Save and start';
+}
+
+// ---------- Language version of Node and Docker image projects (Settings tab) ----------
+
+const runtimeEdit = { saved: '', repo: '', tagsFor: '' };
+
+function runtimeImage() {
+  const tag = byId('edit-image-tag').value.trim();
+  return tag ? `${runtimeEdit.repo}:${tag}` : runtimeEdit.repo;
+}
+
+function renderRuntimeEdit(details) {
+  const section = byId('edit-runtime');
+  const nodeRow = byId('edit-node-row');
+  const imageRow = byId('edit-image-row');
+  nodeRow.hidden = !details.node;
+  imageRow.hidden = !details.image;
+  section.hidden = !details.node && !details.image;
+  if (details.node) {
+    setText('edit-runtime-title', 'Node.js');
+    setText('edit-runtime-help', 'The Node.js version the app runs with. Save and apply makes a new container with it; the project files stay as they are.');
+    const select = byId('edit-node-version');
+    select.textContent = '';
+    const list = details.node.versions.includes(details.node.version) ? details.node.versions : [details.node.version, ...details.node.versions];
+    for (const v of [...list].sort((a, b) => Number(b) - Number(a))) {
+      const option = document.createElement('option');
+      option.value = v;
+      option.textContent = `Node.js ${v}${v === details.node.version ? ' (now)' : ''}`;
+      select.appendChild(option);
+    }
+    select.value = details.node.version;
+    runtimeEdit.saved = details.node.version;
+  }
+  if (details.image) {
+    const lang = details.image.language;
+    setText('edit-runtime-title', lang ? `${lang} version` : 'Image');
+    setText('edit-runtime-help', `The ${lang || 'image'} version is the tag of the Docker image (${details.image.repo}:<tag>). Pick a tag from the list or type one. Save and apply downloads it and makes a new container; the project files stay as they are.`);
+    setText('edit-image-label', lang ? `${lang} image` : 'Image');
+    setText('edit-image-repo', details.image.repo);
+    byId('edit-image-tag').value = details.image.tag;
+    runtimeEdit.repo = details.image.repo;
+    runtimeEdit.saved = details.image.image;
+    loadImageTags(details.image.repo);
+  }
+  syncRuntimeNote();
+}
+
+// The newest tags of the image on Docker Hub, as suggestions. Read once per image while the form is open.
+async function loadImageTags(repo) {
+  if (runtimeEdit.tagsFor === repo) return;
+  runtimeEdit.tagsFor = repo;
+  const list = byId('edit-image-tags');
+  list.textContent = '';
+  setText('edit-image-tags-state', 'Reading the tags from Docker Hub...');
+  try {
+    const tags = await window.envhub.hubTags(repo);
+    if (runtimeEdit.tagsFor !== repo) return;
+    for (const tag of tags) {
+      const option = document.createElement('option');
+      option.value = tag;
+      list.appendChild(option);
+    }
+    setText('edit-image-tags-state', tags.length ? `${tags.length} recent tags in the list` : '');
+  } catch (err) {
+    setText('edit-image-tags-state', 'Docker Hub could not be reached; type the tag yourself.');
+  }
+}
+
+function syncRuntimeNote() {
+  const note = byId('edit-runtime-note');
+  let text = '';
+  if (!byId('edit-node-row').hidden) {
+    const chosen = byId('edit-node-version').value;
+    if (chosen && chosen !== runtimeEdit.saved) {
+      text = `Node.js ${runtimeEdit.saved} -> ${chosen}: Save and apply makes a new container with Node.js ${chosen}. Packages with native parts (bcrypt, sharp ...) are built for one Node version: if the app fails to start, delete the "Installed packages" volume in the Volumes tab, and they are installed again for ${chosen}.`;
+    }
+  } else if (!byId('edit-image-row').hidden) {
+    const image = runtimeImage();
+    if (image !== runtimeEdit.saved) {
+      text = `${runtimeEdit.saved} -> ${image}: Save and apply downloads the new image and makes a new container. If packages were installed for the old version and the app fails, delete the "Installed packages" volume in the Volumes tab to install them again.`;
+    }
+  }
+  note.textContent = text;
+  note.hidden = !text;
+}
+
+// The lowest PHP version a composer.json constraint allows: "^8.2|^8.3" -> [8, 2]. Null when unreadable.
+function lowestPhpOf(constraint) {
+  const found = String(constraint || '').match(/(\d+)\.(\d+)/g);
+  if (!found) return null;
+  return found.map((v) => v.split('.').map(Number)).sort((a, b) => a[0] - b[0] || a[1] - b[1])[0];
+}
+
+// Says what a new PHP version does, and warns when composer.json does not allow it.
+function syncPhpVersionNote() {
+  const select = byId('edit-php-version');
+  const note = byId('edit-php-version-note');
+  const chosen = select.value;
+  const saved = select.dataset.saved;
+  if (!chosen || chosen === saved) {
+    note.hidden = true;
+    return;
+  }
+  const [major, minor] = chosen.split('.').map(Number);
+  const low = lowestPhpOf(select.dataset.composer);
+  const tooOld = low && (major < low[0] || (major === low[0] && minor < low[1]));
+  const parts = [`PHP ${saved} -> ${chosen}: Save and apply builds the PHP image again with PHP ${chosen} (a few minutes). The project files and the database stay as they are.`];
+  if (tooOld) {
+    parts.push(`composer.json asks for PHP ${select.dataset.composer}, so ${chosen} is too old: composer and the app will refuse to run.`);
+  } else {
+    parts.push('If the app shows a "Composer detected issues in your platform" error afterwards, run composer install in the php terminal.');
+  }
+  note.textContent = parts.join(' ');
+  note.classList.toggle('is-error', Boolean(tooOld));
+  note.hidden = false;
 }
 
 // Reloads everything that shows ports or containers, now and once more when the containers have settled.
@@ -5680,6 +6401,16 @@ async function saveEdit(applyNow, rebuild = false) {
       }
     }
 
+    // A new image tag is checked on Docker Hub first, so a typo does not stop the next start.
+    if (!byId('edit-image-row').hidden && runtimeImage() !== runtimeEdit.saved) {
+      const problem = await imageProblem(runtimeImage());
+      if (problem) {
+        el.editError.textContent = problem;
+        el.editError.hidden = false;
+        return;
+      }
+    }
+
     let res;
     try {
       res = await window.envhub.updateProject(name, {
@@ -5693,6 +6424,9 @@ async function saveEdit(applyNow, rebuild = false) {
         keepPackages: el.editPython.hidden ? undefined : el.editKeepPackages.checked,
         phpExtensions: el.editPhp.hidden ? undefined : [...el.editPhpExt.querySelectorAll('input[data-ext]')].filter((box) => box.checked).map((box) => box.dataset.ext),
         phpIni: el.editPhp.hidden ? undefined : el.editPhpIni.value,
+        phpVersion: el.editPhp.hidden ? undefined : byId('edit-php-version').value,
+        nodeVersion: byId('edit-node-row').hidden ? undefined : byId('edit-node-version').value,
+        image: byId('edit-image-row').hidden ? undefined : runtimeImage(),
         vendorVolume: el.editVendorRow.hidden ? undefined : el.editVendorVolume.checked,
         versions: Object.fromEntries([...el.editOptions.querySelectorAll('select[data-version-key]')].map((s) => [s.dataset.versionKey, s.value])),
       });
@@ -5709,7 +6443,7 @@ async function saveEdit(applyNow, rebuild = false) {
     el.editMessage.textContent = savedText(res, applyNow);
     // Tell the user that the image still has to be rebuilt. The message stays until it is closed.
     if (!applyNow && res.details.php && res.details.php.rebuildNeeded) {
-      setActionStatus('PHP extensions changed. Click "Save and apply" or "Rebuild PHP container" to install them.', name, 'warn');
+      setActionStatus('PHP version or extensions changed. Click "Save and apply" or "Rebuild PHP container" to build the new PHP image.', name, 'warn');
     }
     await refreshAfterEdit();
     if (applyNow) await applyEdit(name, rebuild);
@@ -7378,6 +8112,16 @@ document.addEventListener('DOMContentLoaded', async () => {
   el.editPhp = byId('edit-php');
   el.editPhpExt = byId('edit-php-ext');
   el.editPhpNote = byId('edit-php-note');
+  byId('edit-php-version').addEventListener('change', syncPhpVersionNote);
+  byId('edit-node-version').addEventListener('change', syncRuntimeNote);
+  byId('edit-laravel-fix').addEventListener('click', async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    const ok = await fixLaravel(editState.name);
+    button.disabled = false;
+    el.editMessage.textContent = ok ? 'Laravel storage and caches fixed.' : 'The fix did not finish; see the message above.';
+  });
+  byId('edit-image-tag').addEventListener('input', syncRuntimeNote);
   el.editRebuild = byId('edit-rebuild');
   el.editPhpIni = byId('edit-php-ini');
   el.versionsWarning = byId('versions-warning');
@@ -7530,6 +8274,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const view = progressViews.get(event.name);
     if (view) view.log(event.lines);
   });
+  window.envhub.onBackupProgress(onBackupProgress);
   window.envhub.onProjectProgress((event) => {
     const view = progressViews.get(event.name);
     if (view) view.update(event);
@@ -7554,10 +8299,14 @@ document.addEventListener('DOMContentLoaded', async () => {
   bindCleanupPage();
   bindRequestsView();
   // Every message bar closes with its x button.
-  document.addEventListener('click', (event) => {
+  // On press as well as on click, for the same reason as the project messages (see paintNote).
+  const closeNoteLine = (event) => {
     const close = event.target.closest('.note-close');
-    if (close) close.closest('.note-line').hidden = true;
-  });
+    if (!close || (event.type === 'pointerdown' && event.button !== 0)) return;
+    close.closest('.note-line').hidden = true;
+  };
+  document.addEventListener('pointerdown', closeNoteLine);
+  document.addEventListener('click', closeNoteLine);
   bindLogView();
   await loadRegistry();
   syncStackForm();

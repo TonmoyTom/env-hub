@@ -5520,3 +5520,171 @@ button.data-service[aria-pressed="true"] .data-service-name {
   font: 12px/1.4 var(--mono);
   color: var(--fg-2);
 }
+
+
+/* ---------- Volume backups ---------- */
+
+.vjob {
+  margin: 10px 0 2px;
+}
+
+.vjob[hidden] {
+  display: none;
+}
+
+.vcard-foot {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.vb-panel {
+  margin-top: 16px;
+}
+
+.vb-panel .panel-head {
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.vb-panel #vb-note {
+  margin: 0 16px 12px;
+}
+
+.vb-panel .vtable td.col-actions {
+  text-align: right;
+}
+
+.vb-panel .vtable .row-actions {
+  justify-content: flex-end;
+  flex-wrap: nowrap;
+}
+
+.vb-panel .panel-head .row-actions {
+  flex-wrap: nowrap;
+  flex: none;
+}
+
+
+.confirm-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  font-size: 13px;
+  color: var(--fg);
+}
+
+/* The hint gets its own line, the buttons go under it. */
+.vcard-foot > span:first-child {
+  flex: 1 0 100%;
+}
+
+
+
+/* PHP version in the project's Settings tab */
+.php-version-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 4px 0 12px;
+}
+
+.php-version-row select {
+  min-width: 170px;
+}
+
+#edit-php-version-note.is-error {
+  color: var(--danger);
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+}
+
+.php-version-row label {
+  display: inline;
+  margin: 0;
+}
+
+.php-version-row select {
+  width: auto;
+  flex: none;
+}
+
+
+
+/* Language version of Node and Docker image projects */
+.image-split {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.image-split input {
+  width: 200px;
+}
+
+.settings-tab .php-version-row select {
+  width: auto;
+  min-width: 190px;
+}
+
+
+
+/* Logs tab: the Laravel storage problem, with its fix */
+.lv-fix {
+  margin: 0 14px 10px;
+  align-items: center;
+  gap: 12px;
+}
+
+.lv-fix .note-text {
+  flex: 1;
+}
+
+
+.laravel-fix-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-top: 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--subtle);
+}
+
+.laravel-fix-row p {
+  margin: 4px 0 0;
+}
+
+.laravel-fix-row button {
+  flex: none;
+}
+
+
+/* Settings tab, danger zone: Clean up Docker and Delete project, each with its own words */
+.danger-actions {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.danger-action {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--danger-border);
+  border-radius: var(--radius-sm);
+}
+
+.danger-action p {
+  margin: 3px 0 0;
+  color: var(--fg-2);
+}
+
+.danger-action button {
+  flex: none;
+}

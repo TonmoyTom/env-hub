@@ -95,15 +95,19 @@ async function projectLogs(projectName, lines = 500) {
 }
 
 // Named data volumes of one project, found by ProjectDockHub labels.
-async function projectVolumeNames(projectName) {
+// Also the volumes a user's own compose file made (the "compose" stack): Compose labels them with the
+// compose project name and names them <prefix>-<project>_<volume>.
+async function projectVolumeNames(projectName, run = runDocker) {
   assertProjectName(projectName);
-  const res = await runDocker([
-    'volume', 'ls', '-q',
-    '--filter', MANAGED_FILTER,
-    '--filter', projectFilter(projectName),
-  ]);
-  if (!res.ok) return [];
-  return res.stdout.split('\n').map((s) => s.trim()).filter((s) => s.startsWith(`${composeProject(projectName)}-`));
+  const base = composeProject(projectName);
+  const ours = await run(['volume', 'ls', '-q', '--filter', MANAGED_FILTER, '--filter', projectFilter(projectName)]);
+  const theirs = await run(['volume', 'ls', '-q', '--filter', `label=com.docker.compose.project=${base}`]);
+  const lines = (res) => (res.ok ? res.stdout.split('\n').map((x) => x.trim()).filter(Boolean) : []);
+  const names = [
+    ...lines(ours).filter((x) => x.startsWith(`${base}-`)),
+    ...lines(theirs).filter((x) => x.startsWith(`${base}_`) || x.startsWith(`${base}-`)),
+  ];
+  return [...new Set(names)];
 }
 
 // Services the project should have but that have no container at all (for example after
@@ -168,6 +172,60 @@ async function serviceAction(projectName, serviceName, action, run = runDocker) 
   return run([...SERVICE_ACTIONS[action], ...ids], { timeout: action === 'start' ? 60000 : 120000 });
 }
 
+// Deletes one volume of a project, so the next start creates it again, empty. Docker refuses to remove a volume a
+// container still has (even a stopped one), so this project's containers that use it are removed first (the next
+// start creates them again). A volume another app's container uses is never touched.
+const VOLUME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$/;
+
+async function removeProjectVolume(projectName, volume, run = runDocker) {
+  assertProjectName(projectName);
+  if (typeof volume !== 'string' || !VOLUME_RE.test(volume)) throw new Error('Invalid volume name');
+  const ids = (res) => (res.ok ? res.stdout.split('\n').map((x) => x.trim()).filter((x) => ID_RE.test(x)) : null);
+  const all = ids(await run(['ps', '-a', '-q', '--filter', `volume=${volume}`]));
+  const ours = ids(await run(['ps', '-a', '-q', '--filter', `volume=${volume}`, '--filter', MANAGED_FILTER, '--filter', projectFilter(projectName)]));
+  if (all === null || ours === null) throw new Error('Could not check which containers use the volume');
+  const others = all.filter((id) => !ours.includes(id));
+  if (others.length > 0) throw new Error(`Another container (not of ${projectName}) uses ${volume}. Remove it first.`);
+  if (ours.length > 0) {
+    const rm = await run(['rm', '-f', ...ours], { timeout: 120000 });
+    if (!rm.ok) throw new Error(firstLine(rm.stderr) || 'Could not remove the containers that use the volume');
+  }
+  const res = await run(['volume', 'rm', volume], { timeout: 60000 });
+  if (!res.ok) throw new Error(firstLine(res.stderr) || `Could not delete ${volume}`);
+  return { ok: true, removedContainers: ours.length };
+}
+
+// "Clean up Docker": everything Docker keeps for one project goes, the project itself stays. Its containers
+// (with their anonymous volumes), the named volumes in `volumes` (the caller picks: cache only, or data too),
+// the images it built in `images`, and its network. The next start makes all of it again.
+async function purgeProject(projectName, { volumes = [], images = [] } = {}, run = runDocker) {
+  assertProjectName(projectName);
+  if (!Array.isArray(volumes) || volumes.some((v) => typeof v !== 'string' || !VOLUME_RE.test(v))) throw new Error('Invalid volume name');
+  if (!Array.isArray(images) || images.some((i) => typeof i !== 'string' || !/^[a-z0-9][a-z0-9._/-]*(:[A-Za-z0-9._-]+)?$/.test(i))) throw new Error('Invalid image name');
+  const found = await run(['ps', '-a', '-q', '--filter', MANAGED_FILTER, '--filter', projectFilter(projectName)]);
+  if (!found.ok) throw new Error(firstLine(found.stderr) || 'Could not find the containers');
+  const ids = found.stdout.split('\n').map((x) => x.trim()).filter((x) => ID_RE.test(x));
+  if (ids.length > 0) {
+    const rm = await run(['rm', '-f', '-v', ...ids], { timeout: 120000 });
+    if (!rm.ok) throw new Error(firstLine(rm.stderr) || 'Could not remove the containers');
+  }
+  const removedVolumes = [];
+  const failed = [];
+  for (const volume of volumes) {
+    const res = await run(['volume', 'rm', volume], { timeout: 60000 });
+    if (res.ok) removedVolumes.push(volume);
+    else if (!/no such volume/i.test(res.stderr || '')) failed.push(`${volume}: ${firstLine(res.stderr)}`);
+  }
+  const removedImages = [];
+  for (const image of images) {
+    const res = await run(['image', 'rm', image], { timeout: 120000 });
+    if (res.ok) removedImages.push(image);
+    else if (!/no such image/i.test(res.stderr || '')) failed.push(`${image}: ${firstLine(res.stderr)}`);
+  }
+  await run(['network', 'rm', networkName(projectName)]);
+  return { ok: failed.length === 0, containers: ids.length, volumes: removedVolumes, images: removedImages, failed };
+}
+
 async function restartProject(projectName) {
   const ids = await projectContainerIds(projectName, { runningOnly: false });
   if (ids.length === 0) {
@@ -184,5 +242,7 @@ module.exports = {
   removeProject,
   missingServices,
   projectVolumeNames,
+  removeProjectVolume,
+  purgeProject,
   projectLogs,
 };

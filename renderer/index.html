@@ -1029,6 +1029,27 @@
               </label>
             </div>
 
+            <div id="edit-runtime" class="form-section" hidden>
+              <div class="form-section-head">
+                <h3 id="edit-runtime-title">Language version</h3>
+                <p class="muted small" id="edit-runtime-help"></p>
+              </div>
+              <div class="php-version-row" id="edit-node-row" hidden>
+                <label for="edit-node-version"><strong>Node.js version</strong></label>
+                <select id="edit-node-version"></select>
+              </div>
+              <div class="php-version-row" id="edit-image-row" hidden>
+                <label for="edit-image-tag"><strong id="edit-image-label">Image</strong></label>
+                <span class="image-split">
+                  <span class="mono" id="edit-image-repo"></span><span class="muted">:</span>
+                  <input id="edit-image-tag" class="mono" list="edit-image-tags" autocomplete="off" spellcheck="false" aria-describedby="edit-runtime-help" />
+                </span>
+                <datalist id="edit-image-tags"></datalist>
+                <span class="muted small" id="edit-image-tags-state"></span>
+              </div>
+              <p id="edit-runtime-note" class="cred-warning small" role="status" hidden></p>
+            </div>
+
             <div id="edit-php" class="form-section" hidden>
               <div class="form-section-head">
                 <h3>PHP</h3>
@@ -1042,10 +1063,15 @@
                   <code>php -m</code> in the php terminal.
                 </p>
               </div>
+              <div class="php-version-row">
+                <label for="edit-php-version"><strong>PHP version</strong></label>
+                <select id="edit-php-version"></select>
+                <span class="muted small" id="edit-php-version-now"></span>
+              </div>
+              <p id="edit-php-version-note" class="cred-warning small" role="alert" hidden></p>
               <p id="edit-php-note" class="cred-warning small" role="alert" hidden>
-                The PHP extensions changed, but the PHP image was not rebuilt
-                yet. Click Save and apply, or Rebuild PHP container, to install
-                them.
+                The PHP version or extensions changed, but the PHP image was not
+                rebuilt yet. Click Save and apply, or Rebuild PHP container.
               </p>
               <fieldset id="edit-php-ext" class="options tiles"></fieldset>
               <label for="edit-php-ini"><strong>php.ini settings</strong></label>
@@ -1062,6 +1088,17 @@
                 the PHP settings; they do not replace the whole php.ini. Saving
                 and applying restarts the PHP container.
               </p>
+              <div class="laravel-fix-row">
+                <div>
+                  <strong>Laravel storage &amp; caches</strong>
+                  <p class="muted small">
+                    "View path not found", "Please provide a valid cache path" or laravel.log cannot be opened?
+                    This makes the missing storage/ and bootstrap/cache folders, removes old cached config and
+                    routes, and runs <code>php artisan optimize:clear</code>. Your files and the database are not touched.
+                  </p>
+                </div>
+                <button type="button" class="btn-sm" id="edit-laravel-fix">Fix Laravel storage &amp; caches</button>
+              </div>
             </div>
 
             <div class="form-section">
@@ -1129,9 +1166,24 @@
             <div class="form-section danger-zone">
               <div class="form-section-head">
                 <h3>Danger zone</h3>
-                <p class="small" id="edit-danger-text">Delete stops and removes the containers of this project.</p>
+                <p class="small">Each action asks before anything is removed.</p>
               </div>
-              <button type="button" class="danger-outline" id="edit-delete">Delete project...</button>
+              <div class="danger-actions">
+                <div class="danger-action">
+                  <div>
+                    <strong>Clean up Docker</strong>
+                    <p class="small">Removes what Docker keeps for this project: containers, the image it built, and installed packages. Database data stays unless you choose otherwise. The project and its folder stay; the next start builds everything again.</p>
+                  </div>
+                  <button type="button" class="danger-outline" id="edit-purge">Clean up Docker...</button>
+                </div>
+                <div class="danger-action">
+                  <div>
+                    <strong>Delete project</strong>
+                    <p class="small" id="edit-danger-text">Delete stops and removes the containers of this project.</p>
+                  </div>
+                  <button type="button" class="danger-outline" id="edit-delete">Delete project...</button>
+                </div>
+              </div>
             </div>
             <div id="edit-slow-tip" class="form-section"></div>
 
@@ -1297,6 +1349,10 @@
               </div>
             </div>
             <p class="error small lv-error" id="lv-error" role="alert"></p>
+            <div class="note-line lv-fix" id="lv-fix" data-kind="error" role="alert" hidden>
+              <span class="note-text">Laravel cannot use its storage folders (for example "View path not found"): a folder under storage/ or bootstrap/cache is missing, not writable, or an old config cache points to the wrong place.</span>
+              <button type="button" class="btn-xs primary" id="lv-fix-btn">Fix it</button>
+            </div>
             <div class="lv-body" id="lv-body" tabindex="0" aria-label="Log lines"></div>
             <div class="lv-foot"><span id="lv-foot-left"></span><span id="lv-foot-right"></span></div>
           </section>
@@ -1358,9 +1414,10 @@
               <div class="panel-toolbar">
                 <div>
                   <h3 class="panel-title">Unused volumes</h3>
-                  <p class="muted small du-sub">Volumes no container uses, not even a stopped one. They often hold old database data: remove only what you no longer need. Removed data cannot come back.</p>
+                  <p class="muted small du-sub">Volumes no container uses, not even a stopped one. They often hold old database data: remove only what you no longer need, or back them up first. Removed data cannot come back.</p>
                 </div>
                 <div class="push-right toolbar-actions">
+                  <button type="button" class="btn-sm" id="vol-backup" disabled title="Saves the ticked volumes as .tar.gz files in Documents\ProjectDockHub backups\unused-volumes">Back up selected</button>
                   <button type="button" class="btn-sm danger-outline" id="vol-remove" disabled>Remove selected</button>
                 </div>
               </div>

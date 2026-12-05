@@ -57,6 +57,18 @@ const INVOKE = {
   setPort: 'project:setPort',
   projectStats: 'project:stats',
   containerWhy: 'container:why',
+  laravelRepair: 'laravel:repair',
+  purgePlan: 'project:purgePlan',
+  purgeProject: 'project:purge',
+  backupList: 'backup:list',
+  volumeRemove: 'volume:remove',
+  backupCreate: 'backup:create',
+  backupRestore: 'backup:restore',
+  backupPickFile: 'backup:pickFile',
+  backupRestorePicked: 'backup:restorePicked',
+  backupDelete: 'backup:delete',
+  backupOpenFolder: 'backup:openFolder',
+  backupUnused: 'backup:unused',
   diskUsage: 'system:diskUsage',
   unusedVolumes: 'system:unusedVolumes',
   pruneDocker: 'system:prune',
@@ -84,6 +96,7 @@ const EVENTS = {
   containersChanged: 'containers:changed',
   dockerState: 'docker:state',
   projectProgress: 'project:progress',
+  backupProgress: 'backup:progress',
   projectLog: 'project:log',
   menuAction: 'menu:action',
 };
@@ -153,6 +166,18 @@ contextBridge.exposeInMainWorld('envhub', {
   setPort: (name, service, container, port) => ipcRenderer.invoke(INVOKE.setPort, name, service, container, port),
   projectStats: (name) => ipcRenderer.invoke(INVOKE.projectStats, name),
   containerWhy: (name, service) => ipcRenderer.invoke(INVOKE.containerWhy, name, service),
+  laravelRepair: (name) => ipcRenderer.invoke(INVOKE.laravelRepair, name),
+  purgePlan: (name) => ipcRenderer.invoke(INVOKE.purgePlan, name),
+  purgeProject: (name, options) => ipcRenderer.invoke(INVOKE.purgeProject, name, options ?? null),
+  backupList: (name) => ipcRenderer.invoke(INVOKE.backupList, name),
+  volumeRemove: (name, volume) => ipcRenderer.invoke(INVOKE.volumeRemove, name, volume),
+  backupCreate: (name, volume) => ipcRenderer.invoke(INVOKE.backupCreate, name, volume),
+  backupRestore: (name, volume, file) => ipcRenderer.invoke(INVOKE.backupRestore, name, volume, file),
+  backupPickFile: (name) => ipcRenderer.invoke(INVOKE.backupPickFile, name),
+  backupRestorePicked: (name, volume, id) => ipcRenderer.invoke(INVOKE.backupRestorePicked, name, volume, id),
+  backupDelete: (name, file) => ipcRenderer.invoke(INVOKE.backupDelete, name, file),
+  backupOpenFolder: (name) => ipcRenderer.invoke(INVOKE.backupOpenFolder, name ?? null),
+  backupUnused: (volume) => ipcRenderer.invoke(INVOKE.backupUnused, volume),
   diskUsage: () => ipcRenderer.invoke(INVOKE.diskUsage),
   unusedVolumes: () => ipcRenderer.invoke(INVOKE.unusedVolumes),
   pruneDocker: (kind) => ipcRenderer.invoke(INVOKE.pruneDocker, kind),
@@ -169,6 +194,11 @@ contextBridge.exposeInMainWorld('envhub', {
     const listener = (_event, data) => callback(data);
     ipcRenderer.on(EVENTS.projectProgress, listener);
     return () => ipcRenderer.removeListener(EVENTS.projectProgress, listener);
+  },
+  onBackupProgress: (callback) => {
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on(EVENTS.backupProgress, listener);
+    return () => ipcRenderer.removeListener(EVENTS.backupProgress, listener);
   },
   onProjectLog: (callback) => {
     const listener = (_event, data) => callback(data);

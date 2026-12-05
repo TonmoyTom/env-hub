@@ -58,7 +58,8 @@ function parseVolumeSizes(text, projectName) {
     if (!line.trim()) break;
     const cols = line.trim().split(/\s{2,}/);
     if (cols.length < 3) break;
-    if (cols[0].startsWith(prefix)) {
+    // <prefix>-<project>-<service>-data, or <prefix>-<project>_<volume> from a user's own compose file.
+    if (cols[0].startsWith(prefix) || cols[0].startsWith(`${composeProject(projectName)}_`)) {
       volumes.push({ name: cols[0], bytes: parseSize(cols[cols.length - 1], DECIMAL) });
     }
   }

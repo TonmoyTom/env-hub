@@ -1,9 +1,12 @@
 'use strict';
 
+const fs = require('fs');
+const path = require('path');
+
 const { CREATABLE_STACKS, stackLabel } = require('./index');
-const { packageRule } = require('./docker');
+const { packageRule, normalizeDockerInput } = require('./docker');
 const { normalizeOptions } = require('./laravel');
-const { normalizeNodeOptions } = require('./node');
+const { normalizeNodeOptions, NODE_STACKS } = require('./node');
 const { normalizeExtraServices, MAX_EXTRAS } = require('./extras');
 const { commandText } = require('./links');
 const registry = require('../registry/versions');
@@ -12,6 +15,41 @@ const { normalizeDbName, dbNameOf, normalizeDbUser, dbUserOf, normalizePassword,
 
 // Editing the services of a project that already exists.
 // Everything here is pure: it takes a saved spec and returns a new one, nothing is written.
+
+// "python:3.12-slim" -> { image, repo: "python", tag: "3.12-slim" }. No tag means "latest".
+function splitImage(image) {
+  const text = String(image || '');
+  const slash = text.lastIndexOf('/');
+  const colon = text.lastIndexOf(':');
+  if (colon > slash) return { image: text, repo: text.slice(0, colon), tag: text.slice(colon + 1) };
+  return { image: text, repo: text, tag: 'latest' };
+}
+
+// The language an image runs, in words for the form: "python" -> Python.
+const IMAGE_LANGUAGES = [
+  [/(^|\/)python$/, 'Python'], [/(^|\/)node$/, 'Node.js'], [/(^|\/)golang$/, 'Go'], [/(^|\/)ruby$/, 'Ruby'],
+  [/(^|\/)php$/, 'PHP'], [/(^|\/)(openjdk|eclipse-temurin|amazoncorretto|maven|gradle)$/, 'Java'],
+  [/dotnet/, '.NET'], [/(^|\/)rust$/, 'Rust'], [/(^|\/)elixir$/, 'Elixir'], [/(^|\/)(oven\/bun|bun)$/, 'Bun'],
+  [/deno/, 'Deno'],
+];
+
+function languageOfImage(image) {
+  const repo = splitImage(image).repo.toLowerCase();
+  const hit = IMAGE_LANGUAGES.find(([re]) => re.test(repo));
+  return hit ? hit[1] : '';
+}
+
+// The "php" line of composer.json ("^8.2"), or '' when there is none or it cannot be read.
+function composerPhpOf(folder) {
+  if (!folder) return '';
+  try {
+    const data = JSON.parse(fs.readFileSync(path.join(folder, 'composer.json'), 'utf8'));
+    const php = data && data.require && data.require.php;
+    return typeof php === 'string' ? php.slice(0, 100) : '';
+  } catch (err) {
+    return '';
+  }
+}
 
 function isEditable(spec) {
   return Boolean(spec) && CREATABLE_STACKS.includes(spec.stack);
@@ -59,9 +97,20 @@ function describeForEdit(spec, platform = process.platform) {
     keepPackages: spec.keepPackages === true,
     versions: Object.fromEntries(registry.SERVICE_KEYS.map((key) => [key, registry.serviceVersion(spec.versions, key)])),
     mail: spec.mail || { host: '', port: '', username: '', password: '' },
+    // The language version of the other stacks: Node projects pick a Node version, Docker image projects
+    // (Python, Go, Ruby ...) change the image tag. Changing it makes a new container on Save and apply.
+    node: NODE_STACKS.includes(spec.stack)
+      ? { version: String(spec.nodeVersion), versions: registry.list('node').map(String) }
+      : null,
+    image: spec.stack === 'docker' ? { ...splitImage(spec.image), language: languageOfImage(spec.image) } : null,
     // Only Laravel projects have a PHP container whose extensions and php.ini can be changed.
     php: spec.stack === 'laravel'
       ? {
+        // The PHP version can be changed too: the PHP image is built again from the new version on the next start.
+        version: String(spec.phpVersion),
+        versions: registry.list('php').map(String),
+        // What the project's composer.json asks for ("^8.2"), so the form can warn about a version it does not allow.
+        composerPhp: composerPhpOf(spec.folder),
         extensions: normalizeExtensions(spec.phpExtensions),
         available: extensionList(),
         ini: spec.phpIni || '',
@@ -69,7 +118,9 @@ function describeForEdit(spec, platform = process.platform) {
         vendorVolume: spec.vendorVolume === true,
         vendorVolumeAvailable: platform !== 'linux',
         // True when the saved list of extensions is not what the PHP image was last built with.
-        rebuildNeeded: JSON.stringify(normalizeExtensions(spec.phpExtensions)) !== JSON.stringify(normalizeExtensions(spec.phpBuilt)),
+        // Also true after the PHP version changed (phpBuiltVersion is saved after each good start).
+        rebuildNeeded: JSON.stringify(normalizeExtensions(spec.phpExtensions)) !== JSON.stringify(normalizeExtensions(spec.phpBuilt))
+          || Boolean(spec.phpBuiltVersion && String(spec.phpBuiltVersion) !== String(spec.phpVersion)),
       }
       : null,
     extras: (spec.extraServices || []).map((extra) => ({
@@ -125,6 +176,23 @@ function applyServiceEdit(spec, input, platform = process.platform) {
     ? spec.phpExtensions
     : normalizeExtensions(input.phpExtensions);
   const phpIni = !isLaravel || input.phpIni === undefined ? spec.phpIni : normalizePhpIni(input.phpIni);
+  // Node version (Node stacks) and image (Docker image projects). A missing field keeps the saved one.
+  let nodeVersion = spec.nodeVersion;
+  if (NODE_STACKS.includes(spec.stack) && input.nodeVersion !== undefined && input.nodeVersion !== null && input.nodeVersion !== '') {
+    if (!registry.has('node', String(input.nodeVersion))) throw new Error('Unsupported Node version');
+    nodeVersion = String(input.nodeVersion);
+  }
+  let image = spec.image;
+  if (spec.stack === 'docker' && typeof input.image === 'string' && input.image.trim() !== '') {
+    image = normalizeDockerInput({ image: input.image, containerPort: spec.containerPort, command: spec.command }).image;
+  }
+
+  // A missing field keeps the saved version. Only versions ProjectDockHub offers are accepted.
+  let phpVersion = spec.phpVersion;
+  if (isLaravel && input.phpVersion !== undefined && input.phpVersion !== null && input.phpVersion !== '') {
+    if (!registry.has('php', String(input.phpVersion))) throw new Error('Unsupported PHP version');
+    phpVersion = String(input.phpVersion);
+  }
   const vendorVolume = input.vendorVolume === undefined ? spec.vendorVolume : input.vendorVolume === true;
 
   return {
@@ -132,6 +200,9 @@ function applyServiceEdit(spec, input, platform = process.platform) {
     options,
     phpExtensions: phpExtensions && phpExtensions.length > 0 ? phpExtensions : undefined,
     phpIni: phpIni || undefined,
+    phpVersion,
+    nodeVersion,
+    image,
     vendorVolume: vendorVolume === true && isLaravel && platform !== 'linux' ? true : undefined,
     extraServices: extraServices.length > 0 ? extraServices : undefined,
     dbName,
@@ -139,7 +210,7 @@ function applyServiceEdit(spec, input, platform = process.platform) {
     dbPassword,
     redisPassword,
     lanShare: lanShare === true ? true : undefined,
-    keepPackages: keepPackages === true && spec.stack === 'docker' && packageRule(spec.image) ? true : undefined,
+    keepPackages: keepPackages === true && spec.stack === 'docker' && packageRule(image) ? true : undefined,
     versions,
     mail,
   };
@@ -157,4 +228,6 @@ function diffServices(before, after) {
   };
 }
 
-module.exports = { isEditable, describeForEdit, applyServiceEdit, diffServices };
+module.exports = {
+  splitImage,
+  languageOfImage, isEditable, describeForEdit, applyServiceEdit, diffServices };

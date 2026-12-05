@@ -42,6 +42,7 @@ function waitsForInput(command) {
 }
 
 const LOG_HINTS = [
+  [/View path not found|Please provide a valid cache path|laravel\.log" could not be opened|bootstrap[\\/]cache directory must be present/i, 'Laravel cannot use its storage/ or bootstrap/cache folders (missing, not writable, or an old config cache).', 'Use "Fix Laravel storage & caches" in the project\'s ... menu or the Logs tab.'],
   [/address already in use|port is already allocated|bind: .*in use/i, 'A port it wants is already used by another program or container.', 'Change the port in the project\'s Settings tab, or stop the other program.'],
   [/permission denied/i, 'It was refused access to a file or folder (permission denied).', 'Check the owner of the mounted folder or volume, or the user the image runs as.'],
   [/exec format error/i, 'The image was built for another processor type (for example ARM instead of x86).', 'Use an image tag made for this computer (amd64 on most Windows PCs).'],
