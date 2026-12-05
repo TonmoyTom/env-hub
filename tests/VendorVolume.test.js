@@ -104,27 +104,37 @@ test('vendor volume: the first start copies vendor once, the next start does not
       if (script.includes('echo autoload=yes')) return { ok: true, stdout: filled ? `autoload=yes\nstamp=${lock}\n` : 'stamp=\n', stderr: '' };
       return { ok: true, stdout: '', stderr: '' };
     };
-    const stream = async (args) => { streamed.push(args); filled = true; return { ok: true, tail: [] }; };
+    // The first start tries composer install in the container (here it fails: no network), then copies.
+    let composerWorks = false;
+    const stream = async (args) => {
+      streamed.push(args);
+      if (args.includes('composer') && !composerWorks) return { ok: false, tail: ['Could not resolve host: repo.packagist.org'] };
+      filled = true;
+      return { ok: true, tail: [] };
+    };
 
     // No tar here: the fast copy fails at once, and the copy through the shared folder is used.
     const noTar = () => fakeChild({ error: Object.assign(new Error('spawn tar ENOENT'), { code: 'ENOENT' }) });
     const first = await syncVendorVolume({ projectName: 'shop', folder, run, stream, spawnFn: noTar });
     assert.deepStrictEqual(first, { ok: true, action: 'copy' });
-    assert.strictEqual(streamed.length, 1);
-    assert.ok(streamed[0].includes(`type=bind,source=${path.join(folder, 'vendor')},target=/src,readonly`));
-    assert.ok(streamed[0].includes('type=volume,source=envhub-shop-php-vendor,target=/dst'));
+    assert.strictEqual(streamed.length, 2);
+    assert.ok(streamed[0].includes('composer'), 'composer install is tried first');
+    assert.ok(streamed[1].includes(`type=bind,source=${path.join(folder, 'vendor')},target=/src,readonly`));
+    assert.ok(streamed[1].includes('type=volume,source=envhub-shop-php-vendor,target=/dst'));
+    assert.ok(streamed[1].includes('envhub-shop-php-vendor-copy'), 'the helper has a name, so Cancel can remove it');
+    composerWorks = true;
     // The fingerprint of composer.lock is passed as an argument, not pasted into the shell text.
     assert.strictEqual(ran[ran.length - 1][ran[ran.length - 1].length - 1], lock);
 
     const second = await syncVendorVolume({ projectName: 'shop', folder, run, stream });
     assert.deepStrictEqual(second, { ok: true, action: 'none' });
-    assert.strictEqual(streamed.length, 1);
+    assert.strictEqual(streamed.length, 2);
 
     // composer.lock changed (git pull): composer install runs inside the PHP container.
     fs.writeFileSync(path.join(folder, 'composer.lock'), '{"packages":[1]}');
     const third = await syncVendorVolume({ projectName: 'shop', folder, run, stream });
     assert.strictEqual(third.action, 'install');
-    assert.deepStrictEqual(streamed[1].slice(-4), ['composer', 'install', '--no-interaction', '--prefer-dist']);
+    assert.deepStrictEqual(streamed[2].slice(-5), ['composer', 'install', '--no-interaction', '--prefer-dist', '--no-progress']);
   } finally {
     fs.rmSync(folder, { recursive: true, force: true });
   }

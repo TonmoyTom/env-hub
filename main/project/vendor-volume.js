@@ -5,7 +5,7 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
-const { runDocker, streamDocker } = require('../docker/exec');
+const { runDocker, streamDocker, trackChild, onJobCancel, jobCancelled } = require('../docker/exec');
 const { composerHint } = require('./composer-hints');
 
 // "Fast vendor" for a Laravel project: vendor/ lives in a Docker volume instead of the shared project folder.
@@ -21,6 +21,10 @@ const VENDOR_TARGET = `${WEB_ROOT}/vendor`;
 const VENDOR_VOLUME = 'vendor';
 const STAMP_FILE = lockFileName;
 const LONG_TIMEOUT_MS = 30 * 60 * 1000;
+// The tar stream gives up when nothing moved for this long (not after a fixed time: a slow disk is not stuck).
+const STALL_MS = 3 * 60 * 1000;
+// Stops a `composer install` that runs inside the php container, after Cancel killed its docker client.
+const KILL_COMPOSER = 'for p in /proc/[0-9]*; do tr "\\0" " " < $p/cmdline 2>/dev/null | grep -q "composer [i]nstall" && kill ${p#/proc/} 2>/dev/null; done; true';
 
 // A short fingerprint of composer.lock. Empty when the project has none.
 function lockHash(folder) {
@@ -80,10 +84,12 @@ function mb(bytes) {
 // Linux) and streams it into a container that unpacks it into the volume. A shared folder is read file by file
 // (slow on Windows and Mac: tens of thousands of files); one stream is many times faster.
 // Resolves { ok, error? }. `progress(fraction, text)` gets called about once a second.
-function copyVendorWithTar({ hostVendor, volume, image, log, progress, total, spawnFn = spawn, timeout = LONG_TIMEOUT_MS }) {
+function copyVendorWithTar({ hostVendor, volume, image, log, progress, total, spawnFn = spawn, timeout = LONG_TIMEOUT_MS, stallMs = STALL_MS, helperName = '' }) {
   return new Promise((resolve) => {
     let settled = false;
     let sent = 0;
+    let lastMove = Date.now();
+    let lastSent = 0;
     const errors = [];
     // tar adds a header of 512 bytes (and padding) per file, so the stream is a bit bigger than the files.
     const expected = Math.max(1, total.bytes + total.files * 1024);
@@ -95,12 +101,12 @@ function copyVendorWithTar({ hostVendor, volume, image, log, progress, total, sp
       resolve(result);
     };
 
-    const pack = spawnFn('tar', ['-cf', '-', '-C', hostVendor, '.'], { windowsHide: true });
-    const unpack = spawnFn('docker', [
-      'run', '--rm', '-i',
+    const pack = trackChild(spawnFn('tar', ['-cf', '-', '-C', hostVendor, '.'], { windowsHide: true }));
+    const unpack = trackChild(spawnFn('docker', [
+      'run', '--rm', '-i', ...(helperName ? ['--name', helperName] : []),
       '--mount', `type=volume,source=${volume},target=/dst`,
       '--entrypoint', 'sh', image, '-c', 'tar -xf - -C /dst',
-    ], { windowsHide: true });
+    ], { windowsHide: true }));
 
     const timer = setTimeout(() => {
       pack.kill();
@@ -109,6 +115,15 @@ function copyVendorWithTar({ hostVendor, volume, image, log, progress, total, sp
     }, timeout);
 
     const ticker = setInterval(() => {
+      if (sent !== lastSent) {
+        lastSent = sent;
+        lastMove = Date.now();
+      } else if (Date.now() - lastMove > stallMs) {
+        pack.kill();
+        unpack.kill();
+        finish({ ok: false, error: `nothing moved for ${Math.round(stallMs / 60000)} minutes` });
+        return;
+      }
       const fraction = Math.min(0.99, sent / expected);
       const text = `Copying vendor into the volume: ${mb(sent)} of about ${mb(expected)} (${Math.round(fraction * 100)}%)`;
       log(text);
@@ -174,31 +189,58 @@ async function syncVendorVolume({ projectName, folder, log = () => {}, progress 
   });
   if (action === 'none') return { ok: true, action };
 
+  // composer install inside the container, straight into the volume. It downloads the packages and never reads
+  // the Windows folder, which is the slow part of a copy (tens of thousands of small files, each one scanned).
+  const composerInstall = async () => {
+    const stopComposer = onJobCancel(() => run(['exec', container, 'sh', '-c', KILL_COMPOSER]));
+    try {
+      return await stream([
+        'exec', '-w', WEB_ROOT, '-e', 'COMPOSER_ALLOW_SUPERUSER=1', container,
+        'composer', 'install', '--no-interaction', '--prefer-dist', '--no-progress',
+      ], log, { timeout: LONG_TIMEOUT_MS });
+    } finally {
+      stopComposer();
+    }
+  };
+
   let res;
-  if (action === 'copy') {
+  if (action === 'copy' && lock) {
+    if (progress) progress(null, 'Installing the PHP packages into the vendor volume (composer install, usually 1 to 3 minutes)');
+    log('Installing the PHP packages into the vendor volume with composer install (faster than copying the folder from Windows)');
+    res = await composerInstall();
+    if (!res.ok && !jobCancelled()) log(`composer install did not work (${(res.tail || []).slice(-1)[0] || 'unknown error'}). Copying the vendor folder instead`);
+  }
+  if (action === 'copy' && (!res || !res.ok) && !jobCancelled()) {
     log('Copying the vendor folder into a Docker volume. This is done once');
     const total = await folderSize(hostVendor);
     log(`vendor has ${total.files} files, ${mb(total.bytes)}`);
-    const fast = await copyVendorWithTar({ hostVendor, volume, image, log, progress, total, spawnFn });
-    if (fast.ok) {
-      res = { ok: true };
-    } else {
-      // No tar on this computer, or the stream failed: the slower copy through the shared folder.
-      log(`The fast copy did not work (${fast.error}). Copying file by file, this can take several minutes`);
-      res = await stream([
-        'run', '--rm',
-        '--mount', `type=bind,source=${hostVendor},target=/src,readonly`,
-        '--mount', `type=volume,source=${volume},target=/dst`,
-        '--entrypoint', 'sh', image, '-c', 'cp -a /src/. /dst/',
-      ], log, { timeout: LONG_TIMEOUT_MS });
+    const helperName = `${container}-vendor-copy`;
+    const removeHelper = onJobCancel(() => run(['rm', '-f', helperName]));
+    try {
+      const fast = await copyVendorWithTar({ hostVendor, volume, image, log, progress, total, spawnFn, helperName });
+      if (fast.ok) {
+        res = { ok: true };
+      } else if (!jobCancelled()) {
+        // No tar on this computer, or the stream failed: the slower copy through the shared folder.
+        log(`The fast copy did not work (${fast.error}). Copying file by file, this can take several minutes`);
+        await run(['rm', '-f', helperName]);
+        res = await stream([
+          'run', '--rm', '--name', helperName,
+          '--mount', `type=bind,source=${hostVendor},target=/src,readonly`,
+          '--mount', `type=volume,source=${volume},target=/dst`,
+          '--entrypoint', 'sh', image, '-c', 'cp -a /src/. /dst/',
+        ], log, { timeout: LONG_TIMEOUT_MS });
+      } else {
+        res = { ok: false, tail: ['Cancelled'] };
+      }
+    } finally {
+      removeHelper();
     }
-  } else {
+  } else if (action === 'install') {
     log('Installing the PHP packages into the vendor volume (composer install)');
-    res = await stream([
-      'exec', '-w', WEB_ROOT, '-e', 'COMPOSER_ALLOW_SUPERUSER=1', container,
-      'composer', 'install', '--no-interaction', '--prefer-dist',
-    ], log, { timeout: LONG_TIMEOUT_MS });
+    res = await composerInstall();
   }
+  if (jobCancelled()) return { ok: false, action, cancelled: true, error: 'Cancelled' };
   if (!res.ok) {
     const tail = res.tail || [];
     const hint = composerHint(tail);

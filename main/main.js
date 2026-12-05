@@ -41,6 +41,7 @@ const { diagnoseContainer } = require('./docker/health');
 const cleanup = require('./docker/cleanup');
 const volumeBackup = require('./docker/volume-backup');
 const laravelRepair = require('./project/laravel-repair');
+const dbTransfer = require('./docker/db-transfer');
 const crypto = require('crypto');
 const userCompose = require('./compose/user-compose');
 const { composeProject, containerName } = require('./naming');
@@ -50,7 +51,7 @@ const { buildProject, stackLabel, mainWebService, mainWebPort, CREATABLE_STACKS 
 const registry = require('./registry/versions');
 const { normalizeOptions } = require('./stacks/laravel');
 const { normalizeNodeOptions, NODE_STACKS } = require('./stacks/node');
-const { streamDocker, runDocker } = require('./docker/exec');
+const { streamDocker, runDocker, runJob, cancelJob, cancelAllJobs, jobCancelled, jobCancelReason } = require('./docker/exec');
 const { projectStats, projectDisk, openShell } = require('./docker/stats');
 const { searchImages, listTags, imageExists, fetchVersionLists } = require('./docker/hub');
 const { normalizeExtraServices } = require('./stacks/extras');
@@ -254,7 +255,7 @@ function redisServiceOf(config) {
 }
 
 // Viewers the Data tab can show now. More kinds (sql, document) come later; the catalog already names them.
-const SUPPORTED_VIEWERS = new Set(['mail', 'keyvalue', 'requests']);
+const SUPPORTED_VIEWERS = new Set(['mail', 'keyvalue', 'requests', 'sql']);
 
 // The services of a project that have a viewer in the Data tab: [{ service, viewer, label, image }].
 function viewerServices(spec) {
@@ -266,6 +267,7 @@ function viewerServices(spec) {
     // The built-in services by name, in case an image is not in the catalog.
     if (!viewer && svc.name === 'mailpit') viewer = 'mail';
     if (!viewer && svc.name === 'redis') viewer = 'keyvalue';
+    if (!viewer && (svc.name === 'mysql' || svc.name === 'postgres' || dbTransfer.sqlKind(svc.image))) viewer = 'sql';
     if (SUPPORTED_VIEWERS.has(viewer)) out.push({ service: svc.name, viewer, label: entry ? entry.label : svc.name, image: svc.image || '' });
   }
   return out;
@@ -690,7 +692,31 @@ function registerIpcHandlers() {
 
   // `options.apply` is used after the services were edited: the project is started again even when
   // everything is running, so Docker recreates what changed and removes what is gone.
-  handle('project:start', async (name, options) => {
+  // Start and Apply run as a job, so the Cancel button can stop every docker program they started.
+  handle('project:start', (name, options) => runJob(String(name), async () => {
+    let res;
+    try {
+      res = await startProjectNow(name, options);
+    } catch (err) {
+      if (!jobCancelled()) throw err;
+      res = { ok: false };
+    }
+    if (jobCancelled()) {
+      const reason = jobCancelReason();
+      return {
+        ...res,
+        ok: false,
+        cancelled: true,
+        stdout: '',
+        stderr: reason || 'Cancelled. The containers that already started keep running; Start the project again to finish, or Stop it.',
+      };
+    }
+    return res;
+  }));
+
+  handle('project:cancel', async (name) => ({ cancelled: await cancelJob(requireSpec(name).name) }));
+
+  async function startProjectNow(name, options) {
     const spec = requireSpec(name);
     if (spec.stack === 'compose') return startComposeProject(spec, options);
     // `rebuild` builds the PHP image again from nothing (the Rebuild button). It always applies the project.
@@ -756,7 +782,10 @@ function registerIpcHandlers() {
       // vendor/ is in a Docker volume: fill it the first time, and after composer.lock changed.
       report('up', null, 'Preparing the vendor volume');
       const synced = await syncVendorVolume({ projectName: spec.name, folder: spec.folder, log, progress: (fraction, text) => report('up', fraction, text) });
-      if (!synced.ok) {
+      if (!synced.ok && synced.cancelled) {
+        res.ok = false;
+        res.stderr = 'Cancelled';
+      } else if (!synced.ok) {
         res.ok = false;
         res.stderr = `Vendor volume: ${synced.error}. Turn off "Keep vendor in a Docker volume" in the project's Settings tab to go back.`;
       }
@@ -793,7 +822,7 @@ function registerIpcHandlers() {
     } finally {
       startingPorts.delete(spec.name);
     }
-  });
+  }
 
   handle('project:stop', async (name) => {
     const spec = requireSpec(name);
@@ -1279,6 +1308,121 @@ function registerIpcHandlers() {
     return { ...res, freed, keptData: removeData ? [] : plan.data.map((v) => v.name) };
   });
 
+  // ---------- Database import / export (Data tab), without phpMyAdmin's upload limit ----------
+
+  function sqlTarget(spec, wanted) {
+    const list = viewerServices(spec).filter((v) => v.viewer === 'sql');
+    const pick = wanted ? list.find((v) => v.service === wanted) : list[0];
+    if (!pick) throw new Error('This project has no such database');
+    const kind = dbTransfer.sqlKind(pick.image) || (pick.service === 'postgres' ? 'postgres' : 'mysql');
+    return { service: pick.service, kind, container: containerName(spec.name, pick.service) };
+  }
+
+  function dumpsDir(spec) {
+    return path.join(projectBackupsDir(spec.name), 'database');
+  }
+
+  async function containerRunning(container) {
+    const res = await runDocker(['inspect', '--format', '{{.State.Running}}', container]);
+    return res.ok && res.stdout.trim() === 'true';
+  }
+
+  function dbProgress(name, service, op) {
+    return (p) => sendToRenderer('db:progress', { name, service, op, ...p });
+  }
+
+  handle('db:info', async (name, service) => {
+    const spec = requireSpec(name);
+    const target = sqlTarget(spec, service);
+    const running = await containerRunning(target.container);
+    let databases = [];
+    let error = '';
+    if (running) {
+      try {
+        databases = await dbTransfer.listDatabases(target);
+      } catch (err) {
+        error = err.message;
+      }
+    }
+    const dir = dumpsDir(spec);
+    return {
+      service: target.service, kind: target.kind, running, databases, error, dir,
+      defaultDb: CREATABLE_STACKS.includes(spec.stack) ? dbNameOf(spec) : (databases[0] || ''),
+      dumps: dbTransfer.listDumps(dir),
+    };
+  });
+
+  const pickedDumps = new Map();
+  handle('db:pickFile', async (name) => {
+    const spec = requireSpec(name);
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Choose a database dump',
+      defaultPath: dumpsDir(spec),
+      filters: [{ name: 'SQL dumps', extensions: ['sql', 'gz'] }],
+      properties: ['openFile'],
+    });
+    if (res.canceled || res.filePaths.length === 0) return { canceled: true };
+    const id = crypto.randomBytes(12).toString('hex');
+    pickedDumps.set(id, { name: spec.name, file: res.filePaths[0] });
+    const stat = fs.statSync(res.filePaths[0]);
+    return { id, fileName: path.basename(res.filePaths[0]), bytes: stat.size };
+  });
+
+  // source: { id } from db:pickFile, or { file } of a dump in the project's database folder.
+  handle('db:import', (name, service, database, source, options) => {
+    const spec = requireSpec(name);
+    const target = sqlTarget(spec, service);
+    let file;
+    if (source && source.id) {
+      const picked = pickedDumps.get(source.id);
+      if (!picked || picked.name !== spec.name) throw new Error('Choose the file again');
+      pickedDumps.delete(source.id);
+      file = picked.file;
+    } else {
+      const dir = dumpsDir(spec);
+      const base = source && typeof source.file === 'string' ? source.file : '';
+      if (path.basename(base) !== base || !/\.sql(\.gz)?$/i.test(base) || !fs.existsSync(path.join(dir, base))) throw new Error('Invalid dump file');
+      file = path.join(dir, base);
+    }
+    return runJob(`db-${spec.name}`, () => volumeJob(target.container, async () => {
+      if (!(await containerRunning(target.container))) throw new Error(`${target.service} is not running. Start the project first.`);
+      try {
+        return await dbTransfer.importDatabase({ ...target, database, file, reset: Boolean(options && options.reset), onProgress: dbProgress(spec.name, target.service, 'import') });
+      } catch (err) {
+        if (jobCancelled()) throw new Error(jobCancelReason() || 'Cancelled. Rows of the unfinished part were not kept; tables created before the cancel may be there.');
+        throw err;
+      }
+    }));
+  });
+
+  handle('db:export', (name, service, database) => {
+    const spec = requireSpec(name);
+    const target = sqlTarget(spec, service);
+    return runJob(`db-${spec.name}`, () => volumeJob(target.container, async () => {
+      if (!(await containerRunning(target.container))) throw new Error(`${target.service} is not running. Start the project first.`);
+      const res = await dbTransfer.exportDatabase({ ...target, database, dir: dumpsDir(spec), onProgress: dbProgress(spec.name, target.service, 'export') });
+      return { file: path.basename(res.file), bytes: res.bytes, size: res.size, dir: dumpsDir(spec) };
+    }));
+  });
+
+  handle('db:cancel', async (name) => ({ cancelled: await cancelJob(`db-${requireSpec(name).name}`) }));
+
+  handle('db:deleteDump', (name, file) => {
+    const spec = requireSpec(name);
+    const dir = dumpsDir(spec);
+    if (typeof file !== 'string' || path.basename(file) !== file || !/\.sql(\.gz)?$/i.test(file)) throw new Error('Invalid dump file');
+    fs.rmSync(path.join(dir, file), { force: true });
+    return { ok: true };
+  });
+
+  handle('db:openFolder', async (name) => {
+    const dir = dumpsDir(requireSpec(name));
+    fs.mkdirSync(dir, { recursive: true });
+    const error = await shell.openPath(dir);
+    if (error) throw new Error(error);
+    return { ok: true };
+  });
+
   handle('backup:list', (name) => {
     const spec = requireSpec(name);
     const dir = projectBackupsDir(spec.name);
@@ -1724,12 +1868,33 @@ app.whenReady().then(() => {
     (state) => {
       sendToRenderer('docker:state', state);
       scheduleTrayRefresh();
+      if (state === 'down') stopWorkIfDockerIsGone();
     },
   );
   scheduleTrayRefresh();
 
   app.on('activate', () => showWindow());
 });
+
+// Docker stopped while a start, apply or import ran: that work can never finish, and without this it would wait
+// until its long time limit (a vendor copy: 30 minutes and more). The events stream also ends for a short
+// hiccup, so `docker info` decides; only when Docker is really gone is the work stopped, with the reason.
+let dockerGoneCheck = null;
+function stopWorkIfDockerIsGone() {
+  if (dockerGoneCheck) return;
+  dockerGoneCheck = (async () => {
+    try {
+      const state = await checkDocker();
+      if (state && state.running) return;
+      const names = await cancelAllJobs('Docker stopped while this was running, so it could not finish. Start Docker Desktop, wait until it says it is running, then start the project again.');
+      if (names.length) sendToRenderer('docker:state', 'down');
+    } catch (err) {
+      // Checking failed: leave the work alone.
+    } finally {
+      dockerGoneCheck = null;
+    }
+  })();
+}
 
 // Exit asks whether Docker should stop too (Settings > Docker engine). Stopping Docker frees the memory it holds.
 // The quit waits for the answer and for Docker: the first before-quit is held back, and the app quits for real

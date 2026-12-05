@@ -15,6 +15,7 @@ const INVOKE = {
   createProject: 'project:create',
   startProject: 'project:start',
   stopProject: 'project:stop',
+  cancelProject: 'project:cancel',
   restartProject: 'project:restart',
   stopService: 'service:stop',
   startService: 'service:start',
@@ -58,6 +59,13 @@ const INVOKE = {
   projectStats: 'project:stats',
   containerWhy: 'container:why',
   laravelRepair: 'laravel:repair',
+  dbInfo: 'db:info',
+  dbPickFile: 'db:pickFile',
+  dbImport: 'db:import',
+  dbExport: 'db:export',
+  dbCancel: 'db:cancel',
+  dbDeleteDump: 'db:deleteDump',
+  dbOpenFolder: 'db:openFolder',
   purgePlan: 'project:purgePlan',
   purgeProject: 'project:purge',
   backupList: 'backup:list',
@@ -97,6 +105,7 @@ const EVENTS = {
   dockerState: 'docker:state',
   projectProgress: 'project:progress',
   backupProgress: 'backup:progress',
+  dbProgress: 'db:progress',
   projectLog: 'project:log',
   menuAction: 'menu:action',
 };
@@ -113,6 +122,7 @@ contextBridge.exposeInMainWorld('envhub', {
   createProject: (input) => ipcRenderer.invoke(INVOKE.createProject, input),
   startProject: (name, options) => ipcRenderer.invoke(INVOKE.startProject, name, options ?? null),
   stopProject: (name) => ipcRenderer.invoke(INVOKE.stopProject, name),
+  cancelProject: (name) => ipcRenderer.invoke(INVOKE.cancelProject, name),
   restartProject: (name) => ipcRenderer.invoke(INVOKE.restartProject, name),
   stopService: (name, service) => ipcRenderer.invoke(INVOKE.stopService, name, service),
   startService: (name, service) => ipcRenderer.invoke(INVOKE.startService, name, service),
@@ -167,6 +177,13 @@ contextBridge.exposeInMainWorld('envhub', {
   projectStats: (name) => ipcRenderer.invoke(INVOKE.projectStats, name),
   containerWhy: (name, service) => ipcRenderer.invoke(INVOKE.containerWhy, name, service),
   laravelRepair: (name) => ipcRenderer.invoke(INVOKE.laravelRepair, name),
+  dbInfo: (name, service) => ipcRenderer.invoke(INVOKE.dbInfo, name, service),
+  dbPickFile: (name) => ipcRenderer.invoke(INVOKE.dbPickFile, name),
+  dbImport: (name, service, database, source, options) => ipcRenderer.invoke(INVOKE.dbImport, name, service, database, source, options ?? null),
+  dbExport: (name, service, database) => ipcRenderer.invoke(INVOKE.dbExport, name, service, database),
+  dbCancel: (name) => ipcRenderer.invoke(INVOKE.dbCancel, name),
+  dbDeleteDump: (name, file) => ipcRenderer.invoke(INVOKE.dbDeleteDump, name, file),
+  dbOpenFolder: (name) => ipcRenderer.invoke(INVOKE.dbOpenFolder, name),
   purgePlan: (name) => ipcRenderer.invoke(INVOKE.purgePlan, name),
   purgeProject: (name, options) => ipcRenderer.invoke(INVOKE.purgeProject, name, options ?? null),
   backupList: (name) => ipcRenderer.invoke(INVOKE.backupList, name),
@@ -194,6 +211,11 @@ contextBridge.exposeInMainWorld('envhub', {
     const listener = (_event, data) => callback(data);
     ipcRenderer.on(EVENTS.projectProgress, listener);
     return () => ipcRenderer.removeListener(EVENTS.projectProgress, listener);
+  },
+  onDbProgress: (callback) => {
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on(EVENTS.dbProgress, listener);
+    return () => ipcRenderer.removeListener(EVENTS.dbProgress, listener);
   },
   onBackupProgress: (callback) => {
     const listener = (_event, data) => callback(data);

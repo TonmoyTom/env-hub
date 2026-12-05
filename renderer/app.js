@@ -310,7 +310,24 @@ function createProgressView(root) {
     }
   };
   minimize.addEventListener('click', () => setMinimized(!root.classList.contains('progress-mini')));
-  head.append(title, percentText, minimize);
+  // Cancel: shown while a start or apply runs (see runStart). It stops every docker program of that work.
+  const cancel = makeElement('button', 'progress-cancel');
+  cancel.type = 'button';
+  cancel.textContent = 'Cancel';
+  cancel.hidden = true;
+  let onCancel = null;
+  cancel.addEventListener('click', async () => {
+    if (!onCancel) return;
+    cancel.disabled = true;
+    cancel.textContent = 'Cancelling...';
+    try {
+      await onCancel();
+    } catch (err) {
+      cancel.disabled = false;
+      cancel.textContent = 'Cancel';
+    }
+  });
+  head.append(title, percentText, cancel, minimize);
   let startMinimized = false;
   try {
     startMinimized = localStorage.getItem(MIN_KEY) === '1';
@@ -349,6 +366,14 @@ function createProgressView(root) {
   }
 
   return {
+    // fn: what Cancel does; null hides the button.
+    setCancel(fn) {
+      onCancel = fn;
+      cancel.hidden = !fn;
+      cancel.disabled = false;
+      cancel.textContent = 'Cancel';
+    },
+
     begin(text) {
       stop();
       startedAt = Date.now();
@@ -416,6 +441,8 @@ function createProgressView(root) {
 
     finish(ok, text, message) {
       stop();
+      onCancel = null;
+      cancel.hidden = true;
       const seconds = elapsedSeconds();
       items.forEach((item) => {
         item.classList.remove('active');
@@ -439,6 +466,12 @@ function dockerIsDown(text) {
 async function runStart(name, view, options) {
   progressViews.set(name, view);
   forgetProject(name);
+  if (view.setCancel) {
+    view.setCancel(async () => {
+      view.note('Cancelling: stopping the Docker work...');
+      await window.envhub.cancelProject(name);
+    });
+  }
 
   let res;
   try {
@@ -449,6 +482,12 @@ async function runStart(name, view, options) {
     progressViews.delete(name);
   }
 
+  if (view.setCancel) view.setCancel(null);
+  if (res.cancelled) {
+    view.finish(false, `Cancelled: ${name}`, res.stderr);
+    refreshProjectCache(name, 1200);
+    return res;
+  }
   if (res.ok === false) {
     const text = lastLines(res.stderr) || 'Unknown error';
     const down = dockerIsDown(res.stderr);
@@ -6572,6 +6611,7 @@ async function openLinks(name) {
 
 // Which kinds of data the tab can show. The service catalog decides which service has which viewer.
 const VIEWER_INFO = {
+  sql: { label: 'Database', icon: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3"></ellipse><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"></path><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"></path></svg>' },
   mail: { label: 'Mail', icon: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"></rect><path d="M3 7l9 6 9-6"></path></svg>' },
   requests: { label: 'API requests', icon: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h11M11 3l4 4-4 4"></path><path d="M20 17H9M13 13l-4 4 4 4"></path></svg>' },
   keyvalue: { label: 'Key-value', icon: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="6" rx="8" ry="3"></ellipse><path d="M4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6"></path><path d="M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"></path></svg>' },
@@ -6613,7 +6653,9 @@ function openDataService(name, v) {
   el.mailViewCard.hidden = true;
   el.redisViewCard.hidden = true;
   el.reqViewCard.hidden = true;
-  if (v.viewer === 'mail') showMail(name, v.service);
+  el.dbViewCard.hidden = true;
+  if (v.viewer === 'sql') showDatabase(name, v.service);
+  else if (v.viewer === 'mail') showMail(name, v.service);
   else if (v.viewer === 'keyvalue') showRedis(name, v.service);
   else if (v.viewer === 'requests') showRequests(name, v.service);
 }
@@ -6633,6 +6675,229 @@ function showData(name) {
   const wanted = dataChoice.get(name);
   const pick = viewers.find((v) => v.service === wanted) || viewers[0];
   openDataService(name, pick);
+}
+
+// ---------- Database viewer (Data tab): import and export a SQL database of any size ----------
+
+const dbView = { name: '', service: '', info: null, picked: null, busy: false, op: '', chosen: '' };
+const NEW_DB = '__new__';
+
+function dbNote(text, kind = '') {
+  setNote('db-note', text, kind);
+}
+
+function chosenDatabase() {
+  const select = byId('db-select');
+  if (select.value === NEW_DB) return byId('db-new').value.trim();
+  return select.value;
+}
+
+function setDbBusy(op) {
+  dbView.busy = Boolean(op);
+  dbView.op = op || '';
+  byId('db-job').hidden = !op;
+  for (const id of ['db-import', 'db-export', 'db-pick', 'db-refresh', 'db-select']) byId(id).disabled = Boolean(op);
+  if (!op) syncDbImportButton();
+  const track = byId('db-job').querySelector('.du-ptrack');
+  track.classList.add('indeterminate');
+  track.querySelector('span').style.width = '';
+  setText('db-job-text', op === 'import' ? 'Starting the import...' : op === 'export' ? 'Starting the export...' : '');
+  byId('db-cancel').disabled = false;
+  byId('db-cancel').textContent = 'Cancel';
+}
+
+function syncDbImportButton() {
+  const running = Boolean(dbView.info && dbView.info.running);
+  byId('db-import').disabled = dbView.busy || !running || !dbView.picked || !DB_NAME_OK.test(chosenDatabase());
+  byId('db-export').disabled = dbView.busy || !running || byId('db-select').value === NEW_DB || !byId('db-select').value;
+  byId('db-new').hidden = byId('db-select').value !== NEW_DB;
+}
+
+const DB_NAME_OK = /^[A-Za-z0-9_][A-Za-z0-9_$-]{0,63}$/;
+
+function paintDbView() {
+  const info = dbView.info;
+  const select = byId('db-select');
+  // What the user picked; before that, the project's own database.
+  const before = dbView.chosen;
+  select.textContent = '';
+  const names = info ? [...info.databases] : [];
+  if (info && info.defaultDb && !names.includes(info.defaultDb)) names.unshift(info.defaultDb);
+  for (const db of names) {
+    const option = document.createElement('option');
+    option.value = db;
+    option.textContent = db;
+    select.appendChild(option);
+  }
+  const fresh = document.createElement('option');
+  fresh.value = NEW_DB;
+  fresh.textContent = '+ New database...';
+  select.appendChild(fresh);
+  select.value = names.includes(before) || before === NEW_DB ? before : (info && info.defaultDb) || names[0] || NEW_DB;
+  if (!info) select.disabled = true;
+  else if (!dbView.busy) select.disabled = false;
+  setText('db-kind', info ? `${info.kind === 'postgres' ? 'PostgreSQL' : 'MySQL / MariaDB'} · ${info.service}` : '');
+  setText('db-file', dbView.picked ? `${dbView.picked.fileName} (${formatBytes(dbView.picked.bytes)})` : 'No file chosen');
+
+  const body = byId('db-dumps');
+  body.textContent = '';
+  const dumps = info ? info.dumps : [];
+  if (!dumps.length) {
+    const row = makeElement('tr', 'empty-row');
+    const cell = td('muted');
+    cell.colSpan = 4;
+    cell.textContent = 'No saved dumps yet. Export saves one here.';
+    row.appendChild(cell);
+    body.appendChild(row);
+  }
+  for (const dump of dumps) {
+    const row = makeElement('tr', 'trow');
+    const file = td('mono vol-name');
+    file.textContent = dump.file;
+    file.title = dump.file;
+    const when = td('');
+    when.textContent = backupWhen(dump.at);
+    const size = td('num mono');
+    size.textContent = formatBytes(dump.bytes);
+    const actions = td('col-actions');
+    const wrap = makeElement('div', 'row-actions');
+    const load = addButton(wrap, 'Import', () => runDbImport({ file: dump.file }, dump.file));
+    load.classList.add('btn-xs');
+    load.disabled = dbView.busy || !(info && info.running);
+    const remove = addButton(wrap, 'Delete', async () => {
+      const ok = await confirmDialog({ title: 'Delete this dump?', body: `${dump.file}\n\nThe file is deleted from the folder.`, okLabel: 'Delete dump' });
+      if (!ok) return;
+      try {
+        await window.envhub.dbDeleteDump(dbView.name, dump.file);
+      } catch (err) {
+        dbNote(ipcMessage(err), 'error');
+      }
+      loadDbInfo();
+    });
+    remove.classList.add('btn-xs', 'danger-outline');
+    actions.appendChild(wrap);
+    row.append(file, when, size, actions);
+    body.appendChild(row);
+  }
+  if (info && !info.running) dbNote(`${info.service} is not running. Start the project to import or export.`, 'warn');
+  else if (info && info.error) dbNote(info.error, 'error');
+  syncDbImportButton();
+}
+
+async function loadDbInfo() {
+  const { name, service } = dbView;
+  try {
+    const info = await window.envhub.dbInfo(name, service);
+    if (dbView.name !== name || dbView.service !== service) return;
+    dbView.info = info;
+  } catch (err) {
+    dbView.info = null;
+    dbNote(ipcMessage(err), 'error');
+  }
+  paintDbView();
+}
+
+async function showDatabase(name, service) {
+  if (dbView.name !== name || dbView.service !== service) {
+    Object.assign(dbView, { name, service, info: null, picked: null, chosen: '' });
+    dbNote('');
+  }
+  byId('dv-body').appendChild(el.dbViewCard);
+  el.dbViewCard.hidden = false;
+  paintDbView();
+  await loadDbInfo();
+}
+
+async function runDbImport(source, label) {
+  const database = chosenDatabase();
+  if (!DB_NAME_OK.test(database)) {
+    dbNote('Pick a database, or type a name for the new one (letters, digits, _ and -).', 'error');
+    return;
+  }
+  const reset = byId('db-reset').checked;
+  const ok = await confirmDialog({
+    title: `Import into ${database}?`,
+    body: `${label} is loaded into the database ${database}.${reset ? `\n\nEverything now in ${database} is deleted first.` : '\n\nTables in the file replace the tables with the same name; other tables stay.'}\n\nTo keep a copy of the current data, cancel and use Export first.`,
+    okLabel: 'Import',
+    okClass: reset ? '' : 'primary',
+  });
+  if (!ok) return;
+  setDbBusy('import');
+  dbNote(`Importing ${label} into ${database}...`);
+  const started = Date.now();
+  try {
+    await window.envhub.dbImport(dbView.name, dbView.service, database, source, { reset });
+    dbNote(`${label} imported into ${database} in ${elapsedText(Date.now() - started)}.`, 'ok');
+    addNotification({ project: dbView.name, text: `Database ${database}: ${label} imported.`, kind: 'info' });
+    if (source.id) dbView.picked = null;
+  } catch (err) {
+    dbNote(`Import failed: ${ipcMessage(err)}`, 'error');
+  }
+  setDbBusy('');
+  loadDbInfo();
+}
+
+function onDbProgress(data) {
+  if (!data || data.name !== dbView.name || data.service !== dbView.service || !dbView.busy) return;
+  const track = byId('db-job').querySelector('.du-ptrack');
+  if (data.op === 'import' && data.total) {
+    const fraction = Math.min(1, data.bytes / data.total);
+    track.classList.remove('indeterminate');
+    track.querySelector('span').style.width = `${Math.max(2, Math.round(fraction * 100))}%`;
+    setText('db-job-text', `Importing · ${formatBytes(data.bytes)} of ${formatBytes(data.total)} · ${Math.round(fraction * 100)}%`);
+  } else if (data.op === 'export') {
+    setText('db-job-text', `Exporting · ${formatBytes(data.bytes)} of SQL written`);
+  }
+}
+
+function bindDbView() {
+  byId('db-select').addEventListener('change', () => {
+    dbView.chosen = byId('db-select').value;
+    syncDbImportButton();
+    if (byId('db-select').value === NEW_DB) byId('db-new').focus();
+  });
+  byId('db-new').addEventListener('input', syncDbImportButton);
+  byId('db-refresh').addEventListener('click', () => {
+    dbNote('');
+    loadDbInfo();
+  });
+  byId('db-folder').addEventListener('click', () => window.envhub.dbOpenFolder(dbView.name).catch((err) => dbNote(ipcMessage(err), 'error')));
+  byId('db-pick').addEventListener('click', async () => {
+    try {
+      const picked = await window.envhub.dbPickFile(dbView.name);
+      if (picked && !picked.canceled) dbView.picked = picked;
+    } catch (err) {
+      dbNote(ipcMessage(err), 'error');
+    }
+    paintDbView();
+  });
+  byId('db-import').addEventListener('click', () => {
+    if (dbView.picked) runDbImport({ id: dbView.picked.id }, dbView.picked.fileName);
+  });
+  byId('db-export').addEventListener('click', async () => {
+    const database = byId('db-select').value;
+    setDbBusy('export');
+    dbNote(`Exporting ${database}...`);
+    const started = Date.now();
+    try {
+      const res = await window.envhub.dbExport(dbView.name, dbView.service, database);
+      dbNote(`${database} exported to ${res.file} (${formatBytes(res.size)}, ${formatBytes(res.bytes)} of SQL) in ${elapsedText(Date.now() - started)}.`, 'ok');
+    } catch (err) {
+      dbNote(`Export failed: ${ipcMessage(err)}`, 'error');
+    }
+    setDbBusy('');
+    loadDbInfo();
+  });
+  byId('db-cancel').addEventListener('click', async (event) => {
+    event.currentTarget.disabled = true;
+    event.currentTarget.textContent = 'Cancelling...';
+    try {
+      await window.envhub.dbCancel(dbView.name);
+    } catch (err) {
+      dbNote(ipcMessage(err), 'error');
+    }
+  });
+  window.envhub.onDbProgress(onDbProgress);
 }
 
 // ---------- Requests viewer: what an app sent to a fake API (Smocker) ----------
@@ -8152,6 +8417,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   el.mailViewCard = byId('mailview-card');
   el.dataViewCard = byId('dataview-card');
   el.reqViewCard = byId('reqview-card');
+  el.dbViewCard = byId('dbview-card');
   el.redisViewCard = byId('redisview-card');
   el.logsTitle = byId('logs-title');
   el.logsOutput = byId('logs-output');
@@ -8298,6 +8564,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   bindWhyModal();
   bindCleanupPage();
   bindRequestsView();
+  bindDbView();
   // Every message bar closes with its x button.
   // On press as well as on click, for the same reason as the project messages (see paintNote).
   const closeNoteLine = (event) => {

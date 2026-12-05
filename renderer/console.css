@@ -5688,3 +5688,90 @@ button.data-service[aria-pressed="true"] .data-service-name {
 .danger-action button {
   flex: none;
 }
+
+
+/* Cancel in the progress card, next to Minimize */
+.progress-cancel {
+  min-height: 30px;
+  padding: 4px 12px;
+  font-size: 13px;
+  color: var(--danger);
+  border-color: var(--danger-border);
+}
+
+.progress-cancel:hover:not(:disabled) {
+  background: var(--danger-bg);
+}
+
+
+/* Data tab: database import / export */
+.dbview .db-pick-db {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dbview #db-select {
+  min-width: 200px;
+}
+
+.db-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  padding: 0 16px 14px;
+}
+
+@media (max-width: 1100px) {
+  .db-grid { grid-template-columns: 1fr; }
+}
+
+.db-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--subtle);
+}
+
+.db-box .panel-title,
+.db-box p {
+  margin: 0;
+}
+
+.db-job {
+  padding: 0 16px 14px;
+}
+
+.db-job[hidden] {
+  display: none;
+}
+
+.db-job-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.dbview #db-note {
+  margin: 0 16px 12px;
+}
+
+.dbview .vtable .vol-name {
+  max-width: 320px;
+}
+
+.dbview .vtable td.col-actions .row-actions {
+  justify-content: flex-end;
+  flex-wrap: nowrap;
+}
+
+/* The tables inside panels (dumps, backups, unused volumes) fit their panel instead of 960px. */
+.dbview .dtable,
+.vb-panel .dtable {
+  min-width: 0;
+}
+

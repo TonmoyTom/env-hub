@@ -1226,6 +1226,51 @@
             </div>
           </section>
 
+          <section class="panel view-projects dbview" id="dbview-card" hidden>
+            <div class="panel-toolbar">
+              <label class="db-pick-db"><span class="muted small">Database</span>
+                <select id="db-select"></select>
+              </label>
+              <input id="db-new" class="mono" placeholder="name of the new database" autocomplete="off" spellcheck="false" hidden />
+              <span class="muted small" id="db-kind"></span>
+              <div class="push-right toolbar-actions">
+                <button type="button" class="btn-sm" id="db-refresh">Refresh</button>
+                <button type="button" class="btn-sm" id="db-folder">Open folder</button>
+              </div>
+            </div>
+            <div id="db-note" class="note-line" role="status" hidden><span class="note-text"></span><button type="button" class="note-close" aria-label="Close message" title="Close">&times;</button></div>
+            <div class="db-grid">
+              <div class="db-box">
+                <h3 class="panel-title">Import</h3>
+                <p class="muted small">A .sql or .sql.gz file of any size goes straight into the database, with no upload limit (unlike phpMyAdmin). Large files are loaded in one transaction, which is much faster.</p>
+                <div class="row-actions">
+                  <button type="button" class="btn-sm" id="db-pick">Choose file...</button>
+                  <span class="mono small" id="db-file">No file chosen</span>
+                </div>
+                <label class="check-inline"><input type="checkbox" id="db-reset" /> Empty the database first (delete all its tables)</label>
+                <div class="row-actions"><button type="button" class="primary btn-sm" id="db-import" disabled>Import</button></div>
+              </div>
+              <div class="db-box">
+                <h3 class="panel-title">Export</h3>
+                <p class="muted small">Saves the whole database (tables, data, routines and triggers) as a .sql.gz file in Documents\ProjectDockHub backups\&lt;project&gt;\database. Import it here or on another computer.</p>
+                <div class="row-actions"><button type="button" class="btn-sm" id="db-export">Export to .sql.gz</button></div>
+              </div>
+            </div>
+            <div class="db-job" id="db-job" hidden>
+              <div class="du-ptrack indeterminate" role="progressbar" aria-label="Database work"><span></span></div>
+              <div class="db-job-line">
+                <p class="du-ptext" id="db-job-text"></p>
+                <button type="button" class="btn-xs progress-cancel" id="db-cancel">Cancel</button>
+              </div>
+            </div>
+            <div class="table-scroll">
+              <table class="dtable vtable">
+                <thead><tr><th>Saved dumps</th><th>Saved</th><th class="num">Size</th><th class="col-actions"><span class="sr-only">Actions</span></th></tr></thead>
+                <tbody id="db-dumps"></tbody>
+              </table>
+            </div>
+          </section>
+
           <section class="panel view-projects reqview" id="reqview-card" hidden>
             <div class="panel-toolbar">
               <label class="field-search">

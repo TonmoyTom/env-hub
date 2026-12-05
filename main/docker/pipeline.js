@@ -2,7 +2,7 @@
 
 const { containerName, composeProject } = require('../naming');
 const http = require('http');
-const { runDocker, streamDocker } = require('./exec');
+const { runDocker, streamDocker, jobCancelled } = require('./exec');
 
 const PULL_TIMEOUT_MS = 30 * 60 * 1000;
 const BUILD_TIMEOUT_MS = 30 * 60 * 1000;
@@ -120,6 +120,7 @@ async function waitForApp({ projectName, config, report, log = () => {}, timeout
         : 'Installing packages (npm install). The first time this can take a few minutes';
     report('ready', null, detail);
 
+    if (jobCancelled()) return { ok: false, cancelled: true, stdout: '', stderr: 'Cancelled' };
     await new Promise((resolve) => setTimeout(resolve, pollMs));
   }
 
@@ -220,6 +221,7 @@ async function setupProject({ composeFile, composeArgs: givenArgs, projectName, 
   report('pull', 0, 'Checking which images are on this computer');
   const pulled = await pullImages(images, report, log);
   if (!pulled.ok) return pulled;
+  if (jobCancelled()) return { ok: false, cancelled: true, stdout: '', stderr: 'Cancelled' };
 
   if (config.services.some((s) => s.build)) {
     report('build', 0, 'Starting the build');
@@ -228,6 +230,7 @@ async function setupProject({ composeFile, composeArgs: givenArgs, projectName, 
     if (!built.ok) return built;
   }
 
+  if (jobCancelled()) return { ok: false, cancelled: true, stdout: '', stderr: 'Cancelled' };
   report('up', null, 'Starting the containers');
   log('$ docker compose up -d --remove-orphans');
   // --remove-orphans takes away the containers of services the user removed from the project.
