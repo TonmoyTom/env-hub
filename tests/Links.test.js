@@ -31,7 +31,7 @@ test('every service gets its web addresses, shell command and container name', (
   assert.equal(node.container, 'envhub-api-node');
   assert.equal(node.shell, 'docker exec -it envhub-api-node sh');
   assert.deepEqual(node.ports, [{ container: 3000, host: 3000, url: 'http://localhost:3000', lanUrls: [] }]);
-  assert.match(node.command, /^sh -c "npm install/);
+  assert.match(node.command, /^sh -c "\{ npm install/);
 
   const minio = links.services[2];
   assert.equal(minio.command, 'server /data');

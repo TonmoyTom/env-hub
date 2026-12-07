@@ -509,3 +509,30 @@ test('docker check: an empty or error answer is not "running"', () => {
   assert.ok(CONNECT_ERROR.test('Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?'));
   assert.ok(!CONNECT_ERROR.test('27.4.0'));
 });
+
+test('a Node app that keeps crashing is reported, not waited for', async () => {
+  const { waitForApp } = require('../main/docker/pipeline');
+  const config = { services: [{ name: 'node', image: 'node:22', command: ['sh', '-c', 'npm install && npm run dev'], ports: [{ host: 1, container: 3000 }] }] };
+  let restarts = 5;
+  const run = async (args) => {
+    if (args[0] === 'inspect') {
+      restarts += 1;
+      return { ok: true, stdout: `restarting ${restarts}
+`, stderr: '' };
+    }
+    return { ok: true, stdout: 'npm error code EBADPLATFORM', stderr: '' };
+  };
+  const res = await waitForApp({ projectName: 'x', config, report: () => {}, pollMs: 1, run });
+  assert.strictEqual(res.ok, false);
+  assert.match(res.stderr, /keeps crashing/);
+  assert.match(res.stderr, /EBADPLATFORM/);
+});
+
+test('npm install in a container tries again with --force', () => {
+  const { VITE_COMMAND } = require('../main/stacks/laravel');
+  const { NODE_STACK_DEFS } = require('../main/stacks/node');
+  for (const command of [VITE_COMMAND, ...Object.values(NODE_STACK_DEFS).map((d) => d.command)]) {
+    assert.ok(command.includes('{ npm install || { echo "'), command);
+    assert.ok(command.includes('; npm install --force; }; } && npm run '), command);
+  }
+});

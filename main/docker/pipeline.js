@@ -9,6 +9,8 @@ const BUILD_TIMEOUT_MS = 30 * 60 * 1000;
 const UP_TIMEOUT_MS = 5 * 60 * 1000;
 const READY_TIMEOUT_MS = 15 * 60 * 1000;
 const READY_POLL_MS = 2000;
+// The app container restarted this many times while we waited: it crashes on start, waiting longer does not help.
+const MAX_RESTARTS = 3;
 
 // "a2318d6c47ec: Pull complete" (older Docker) or "a2318d6c47ec Pull complete" (newer).
 const LAYER_LINE = /^([0-9a-f]{12,64}):?\s+(.+)$/i;
@@ -82,7 +84,7 @@ function httpAnswers(port) {
 // Waits until the app of a Node project answers, while telling the user what it is doing.
 // Resolves { ok: true } when it answers or when the wait runs out (the project is then still
 // starting, and `notReady` is set), and { ok: false, stderr } when the container stopped.
-async function waitForApp({ projectName, config, report, log = () => {}, timeoutMs = READY_TIMEOUT_MS, pollMs = READY_POLL_MS }) {
+async function waitForApp({ projectName, config, report, log = () => {}, timeoutMs = READY_TIMEOUT_MS, pollMs = READY_POLL_MS, run = runDocker }) {
   const svc = readyService(config);
   if (!svc) return { ok: true };
 
@@ -90,6 +92,7 @@ async function waitForApp({ projectName, config, report, log = () => {}, timeout
   const port = svc.ports[0].host;
   const started = Date.now();
   let lastLine = '';
+  let firstRestarts = null;
   report('ready', null, 'Installing packages (npm install). The first time this can take a few minutes');
   log('Waiting for the app: npm install, then the dev server');
 
@@ -99,14 +102,26 @@ async function waitForApp({ projectName, config, report, log = () => {}, timeout
       return { ok: true };
     }
 
-    const state = await runDocker(['inspect', '--format', '{{.State.Status}}', container]);
-    const status = state.ok ? state.stdout.trim() : '';
+    const state = await run(['inspect', '--format', '{{.State.Status}} {{.RestartCount}}', container]);
+    const [status = '', restartText = ''] = state.ok ? state.stdout.trim().split(/\s+/) : [];
     if (status === 'exited' || status === 'dead') {
-      const out = await runDocker(['logs', '--tail', '15', container]);
+      const out = await run(['logs', '--tail', '15', container]);
       return { ok: false, stdout: '', stderr: 'The app container stopped. ' + (out.stdout + out.stderr).trim() };
     }
+    const restarts = Number.parseInt(restartText, 10);
+    if (Number.isInteger(restarts)) {
+      if (firstRestarts === null) firstRestarts = restarts;
+      if (restarts - firstRestarts >= MAX_RESTARTS) {
+        const out = await run(['logs', '--tail', '15', container]);
+        return {
+          ok: false,
+          stdout: '',
+          stderr: `The app container (${svc.name}) keeps crashing on start, so it was not waited for any longer. Its last lines: ${(out.stdout + out.stderr).trim()}`,
+        };
+      }
+    }
 
-    const out = await runDocker(['logs', '--tail', '3', container]);
+    const out = await run(['logs', '--tail', '3', container]);
     const lines = (out.stdout + out.stderr).split(/[\r\n]+/).map((l) => l.trim()).filter(Boolean);
     const newest = lines[lines.length - 1] || '';
     if (newest && newest !== lastLine) {

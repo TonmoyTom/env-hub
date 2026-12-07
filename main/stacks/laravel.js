@@ -7,6 +7,7 @@ const svc = require('./services');
 
 const registry = require('../registry/versions');
 const { iniHash } = require('./php-extensions');
+const { withNpmInstall } = require('./npm');
 
 // Node for the Vite dev server of a Laravel project. Fixed, as it was before versions could be chosen.
 const NODE_VERSION = '22';
@@ -22,7 +23,7 @@ const OPTION_KEYS = ['mysql', 'redis', 'phpmyadmin', 'node', 'mailpit'];
 const LEGACY_OPTIONS = { mysql: true, redis: true, phpmyadmin: false, node: false, mailpit: true };
 
 const VITE_COMMAND =
-  "if [ -f package.json ]; then npm install && npm run dev -- --host 0.0.0.0; " +
+  `if [ -f package.json ]; then ${withNpmInstall('npm run dev -- --host 0.0.0.0')}; ` +
   "else echo 'No package.json yet'; tail -f /dev/null; fi";
 
 // Returns { mysql, redis, phpmyadmin, node, mailpit } as booleans. Throws on a bad combination.

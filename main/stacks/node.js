@@ -4,14 +4,15 @@ const { NAME_RE } = require('../compose/generate');
 const svc = require('./services');
 const registry = require('../registry/versions');
 const { hostUser } = require('../docker/hostuser');
+const { withNpmInstall } = require('./npm');
 
 // One entry per Node based stack. To add another (Svelte, Astro...), add a line here,
 // then add it to NAMES in stacks/index.js and to the renderer lists (see HANDOVER.md).
 // `port` is the port the dev server listens on inside the container.
-const VITE_DEV = 'npm install && npm run dev -- --host 0.0.0.0';
+const VITE_DEV = withNpmInstall('npm run dev -- --host 0.0.0.0');
 const NODE_STACK_DEFS = {
-  nestjs: { label: 'NestJS', port: 3000, command: 'npm install && npm run start:dev' },
-  nextjs: { label: 'Next.js', port: 3000, command: 'npm install && npm run dev -- -H 0.0.0.0' },
+  nestjs: { label: 'NestJS', port: 3000, command: withNpmInstall('npm run start:dev') },
+  nextjs: { label: 'Next.js', port: 3000, command: withNpmInstall('npm run dev -- -H 0.0.0.0') },
   vue: { label: 'Vue.js', port: 5173, command: VITE_DEV },
   nuxt: { label: 'Nuxt.js', port: 3000, command: VITE_DEV },
 };
