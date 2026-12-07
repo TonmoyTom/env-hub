@@ -119,3 +119,15 @@ test('applySavedPorts ignores invalid saved values', () => {
     assert.equal(applied.services[0].ports[0].host, 8080, String(bad));
   }
 });
+
+test('only running containers of the project hold their ports', () => {
+  const { parseLivePorts } = require('../main/docker/ports');
+  const labels = { 'com.envhub.project': 'shop' };
+  const text = [
+    line({ name: 'envhub-shop-nginx', running: true, labels, live: nginxBinding(8080) }),
+    // Created but never started (its port was taken): the binding is only a wish.
+    line({ name: 'envhub-shop-redis', running: false, labels, bindings: nginxBinding(6379) }),
+    line({ name: 'envhub-blog-nginx', running: true, labels: { 'com.envhub.project': 'blog' }, live: nginxBinding(8081) }),
+  ].join('\n');
+  assert.deepEqual([...parseLivePorts(text, 'shop')], [8080]);
+});

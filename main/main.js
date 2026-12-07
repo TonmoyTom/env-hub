@@ -36,7 +36,7 @@ const {
 } = require('./docker/containers');
 const { describeVolumes } = require('./stacks/volumes');
 const { startEvents } = require('./docker/events');
-const { dockerHostPorts } = require('./docker/ports');
+const { dockerHostPorts, runningHostPorts } = require('./docker/ports');
 const { setupProject, stepsFor, waitForApp } = require('./docker/pipeline');
 const { diagnoseContainer } = require('./docker/health');
 const cleanup = require('./docker/cleanup');
@@ -234,14 +234,6 @@ function knownPorts(spec) {
   // A compose project's ports are the ones in the user's file, never saved ones.
   if (spec.stack === 'compose') return portsOf(configForPorts(spec));
   return portsOf(applySavedPorts(configForPorts(spec), spec.hostPorts));
-}
-
-// Host ports the running containers of this project hold now: the ones in use this session,
-// else the ones saved from the last start.
-function ownedHostPorts(spec) {
-  const assigned = projects.getAssignments(spec.name);
-  const hosts = assigned ? assigned.map((p) => p.host) : Object.values(spec.hostPorts || {});
-  return new Set(hosts.filter((host) => Number.isInteger(host)));
 }
 
 // The service that runs Mailpit / Redis: the built-in one, or an extra service with that image.
@@ -768,7 +760,7 @@ function registerIpcHandlers() {
     const claimed = [...startingPorts.entries()].filter(([other]) => other !== spec.name).flatMap(([, ports]) => [...ports]);
     const reserved = new Set([...projects.hostPortsUsedByOthers(spec.name), ...dockerPorts.keys(), ...claimed]);
     // When changes are applied to a running project, its own ports are not busy: keep them.
-    const owned = apply && (await isProjectRunning(spec.name)) ? ownedHostPorts(spec) : new Set();
+    const owned = apply ? await runningHostPorts(spec.name) : new Set();
     const { project: resolved, changed: moved } = await resolveHostPorts(config, reserved, owned);
     const changed = moved.map((c) => ({ ...c, usedBy: dockerPorts.get(c.wanted) || null }));
     startingPorts.set(spec.name, new Set(portsOf(resolved).map((p) => p.host)));
@@ -951,7 +943,6 @@ function registerIpcHandlers() {
   // Everything checkHostPort needs to know about one project and the rest of the computer.
   async function portFacts(spec, service, container, port) {
     const ownPorts = knownPorts(spec);
-    const running = await isProjectRunning(spec.name);
     const otherProjects = new Map();
     for (const other of projects.listSpecs()) {
       if (other.name === spec.name) continue;
@@ -964,7 +955,7 @@ function registerIpcHandlers() {
       service,
       container: Number(container),
       ownPorts,
-      ownRunning: running ? ownedHostPorts(spec) : new Set(),
+      ownRunning: await runningHostPorts(spec.name),
       otherProjects,
       dockerOwners: await dockerHostPorts(spec.name),
       isPortFree,

@@ -87,21 +87,42 @@ function parseInspectOutput(text, excludeProject) {
   return owners;
 }
 
+// Host ports the running containers of one project hold right now, from the same inspect output.
+// A container that was only created, or stopped, holds nothing: another program may have taken its port since.
+function parseLivePorts(text, projectName) {
+  const ports = new Set();
+  for (const line of String(text || '').split('\n')) {
+    const fields = line.split('\t');
+    if (fields.length < 5 || fields[1].trim() !== 'true') continue;
+    if ((parseJson(fields[2]) || {})[LABELS.project] !== projectName) continue;
+    for (const port of portsFromBindings(parseJson(fields[4]))) ports.add(port);
+  }
+  return ports;
+}
+
 // Host ports published by every Docker container on this machine, running or stopped.
 // Returns an empty map if Docker cannot be queried. The start itself will report that error.
 async function dockerHostPorts(excludeProject) {
+  return parseInspectOutput(await inspectAll(), excludeProject);
+}
+
+async function runningHostPorts(projectName) {
+  return parseLivePorts(await inspectAll(), projectName);
+}
+
+async function inspectAll() {
   const list = await runDocker(['ps', '-a', '-q']);
-  if (!list.ok) return new Map();
+  if (!list.ok) return '';
 
   const ids = list.stdout
     .split('\n')
     .map((id) => id.trim())
     .filter((id) => ID_RE.test(id));
-  if (ids.length === 0) return new Map();
+  if (ids.length === 0) return '';
 
   // inspect can exit non-zero if a container vanished mid-call, but stdout still has the rest.
   const res = await runDocker(['inspect', '--format', FORMAT, ...ids]);
-  return parseInspectOutput(res.stdout, excludeProject);
+  return res.stdout;
 }
 
-module.exports = { dockerHostPorts, parseInspectOutput };
+module.exports = { dockerHostPorts, runningHostPorts, parseInspectOutput, parseLivePorts };
