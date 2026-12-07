@@ -206,3 +206,16 @@ test('composer hints: the common failures get a plain sentence, an unknown one g
   assert.strictEqual(composerHint(['something else']), '');
   assert.strictEqual(composerHint(undefined), '');
 });
+
+test('vendor volume: composer output moves the progress bar', () => {
+  const { composerProgress } = require('../main/project/vendor-volume');
+  const read = composerProgress();
+  assert.strictEqual(read('Installing dependencies from lock file (including require-dev)'), null);
+  assert.strictEqual(read('Package operations: 2 installs, 0 updates, 0 removals').fraction, 0);
+  assert.deepStrictEqual(read('- Downloading a/b (1.0.0)'), { fraction: 0.225, text: 'Downloading packages: 1 of 2' });
+  read('- Downloading c/d (1.0.0)');
+  read('- Installing a/b (1.0.0): Extracting archive');
+  assert.deepStrictEqual(read('- Installing c/d (1.0.0): Extracting archive'), { fraction: 0.9, text: 'Installing packages: 2 of 2' });
+  assert.strictEqual(read('Generating optimized autoload files').fraction, 0.92);
+  assert.strictEqual(read('> @php artisan package:discover --ansi').fraction, 0.96);
+});

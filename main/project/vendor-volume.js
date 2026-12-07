@@ -80,6 +80,39 @@ function mb(bytes) {
   return `${Math.round(bytes / 1e6)} MB`;
 }
 
+// Reads what composer prints, so the progress bar moves during a long install.
+// Returns a function: line -> { fraction, text }, or null for a line that says nothing about progress.
+// Downloading is half of the work of a package and unpacking the other half; the scripts come last.
+function composerProgress() {
+  let total = 0;
+  let downloaded = 0;
+  let installed = 0;
+  let fraction = 0;
+  const at = (value, text) => {
+    fraction = Math.max(fraction, value);
+    return { fraction, text };
+  };
+  const packages = () => 0.9 * Math.min(1, (Math.min(downloaded, total) + Math.min(installed, total)) / (2 * total));
+  return (line) => {
+    const plan = /^Package operations: (\d+) installs?, (\d+) updates?, (\d+) removals?/.exec(line);
+    if (plan) {
+      total = Number(plan[1]) + Number(plan[2]) + Number(plan[3]);
+      return total > 0 ? at(0, `Composer has ${total} packages to install`) : null;
+    }
+    if (total > 0 && /^- Downloading /.test(line)) {
+      downloaded += 1;
+      return at(packages(), `Downloading packages: ${Math.min(downloaded, total)} of ${total}`);
+    }
+    if (total > 0 && /^- (Installing|Upgrading|Downgrading|Removing) /.test(line)) {
+      installed += 1;
+      return at(packages(), `Installing packages: ${Math.min(installed, total)} of ${total}`);
+    }
+    if (/^Generating .*autoload files/.test(line)) return at(0.92, 'Building the autoload files');
+    if (/^> /.test(line)) return at(0.96, "Running the project's setup scripts");
+    return null;
+  };
+}
+
 // The fast way to fill the volume: this computer packs vendor/ with tar (built into Windows 10+, Mac and
 // Linux) and streams it into a container that unpacks it into the volume. A shared folder is read file by file
 // (slow on Windows and Mac: tens of thousands of files); one stream is many times faster.
@@ -193,11 +226,17 @@ async function syncVendorVolume({ projectName, folder, log = () => {}, progress 
   // the Windows folder, which is the slow part of a copy (tens of thousands of small files, each one scanned).
   const composerInstall = async () => {
     const stopComposer = onJobCancel(() => run(['exec', container, 'sh', '-c', KILL_COMPOSER]));
+    const read = composerProgress();
+    const onLine = (line) => {
+      log(line);
+      const step = progress && read(line);
+      if (step) progress(step.fraction, step.text);
+    };
     try {
       return await stream([
         'exec', '-w', WEB_ROOT, '-e', 'COMPOSER_ALLOW_SUPERUSER=1', container,
         'composer', 'install', '--no-interaction', '--prefer-dist', '--no-progress',
-      ], log, { timeout: LONG_TIMEOUT_MS });
+      ], onLine, { timeout: LONG_TIMEOUT_MS });
     } finally {
       stopComposer();
     }
@@ -237,6 +276,7 @@ async function syncVendorVolume({ projectName, folder, log = () => {}, progress 
       removeHelper();
     }
   } else if (action === 'install') {
+    if (progress) progress(null, 'Installing the PHP packages into the vendor volume (composer install)');
     log('Installing the PHP packages into the vendor volume (composer install)');
     res = await composerInstall();
   }
@@ -253,4 +293,4 @@ async function syncVendorVolume({ projectName, folder, log = () => {}, progress 
   return { ok: true, action };
 }
 
-module.exports = { syncVendorVolume, vendorPlan, lockHash, folderSize, copyVendorWithTar, VENDOR_TARGET, VENDOR_VOLUME, STAMP_FILE };
+module.exports = { syncVendorVolume, composerProgress, vendorPlan, lockHash, folderSize, copyVendorWithTar, VENDOR_TARGET, VENDOR_VOLUME, STAMP_FILE };

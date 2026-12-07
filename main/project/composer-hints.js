@@ -4,6 +4,10 @@
 // are checked for the common causes and a short plain sentence is added. Returns '' when nothing is known.
 const HINTS = [
   {
+    test: /--ignore-platform-req=ext-([a-z0-9_]+)/i,
+    text: (m) => `The PHP extension "${m[1]}" is missing. If it is under PHP extensions in the project's Settings tab, tick it and click "Save and apply".`,
+  },
+  {
     test: /security advisories|policy\.advisories/i,
     text: 'Composer refused old package versions because of known security problems. Save and apply the project (so the container gets the new settings) and run the command again.',
   },

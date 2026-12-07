@@ -19,6 +19,7 @@ const { startDockerDesktop, downloadUrl } = require('./docker/launch');
 const { shutDownDocker } = require('./docker/desktop');
 const { syncVendorVolume } = require('./project/vendor-volume');
 const { composerHint } = require('./project/composer-hints');
+const { missingExtensions, withNeededExtensions } = require('./project/composer-platform');
 const { previewDockerFiles, generateDockerFiles } = require('./project/docker-files');
 const { runningProjects } = require('./tray');
 const {
@@ -717,7 +718,7 @@ function registerIpcHandlers() {
   handle('project:cancel', async (name) => ({ cancelled: await cancelJob(requireSpec(name).name) }));
 
   async function startProjectNow(name, options) {
-    const spec = requireSpec(name);
+    let spec = requireSpec(name);
     if (spec.stack === 'compose') return startComposeProject(spec, options);
     // `rebuild` builds the PHP image again from nothing (the Rebuild button). It always applies the project.
     const rebuild = Boolean(options) && options.rebuild === true;
@@ -745,6 +746,17 @@ function registerIpcHandlers() {
 
     const report = progressReporter(spec.name, stepsFor(config));
     const log = logSender(spec.name);
+    // A package may need a PHP extension the image does not have (composer install would stop on it):
+    // add it to the project before the image is built.
+    if (spec.stack === 'laravel') {
+      const missing = missingExtensions(spec.folder, spec.phpExtensions);
+      if (missing.length > 0) {
+        const next = { ...spec, phpExtensions: withNeededExtensions(spec.folder, spec.phpExtensions) };
+        writePhpSettings(next, { dockerfile: true });
+        spec = projects.updateSpec(spec.name, { phpExtensions: next.phpExtensions });
+        log(`Added the PHP extensions your packages need: ${missing.join(', ')}`);
+      }
+    }
     report('ports', null, 'Looking for free ports');
     log('Looking for free ports');
 

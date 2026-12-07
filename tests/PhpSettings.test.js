@@ -104,3 +104,24 @@ test('a terminal starts in the project folder inside the container', async () =>
   assert.equal(php.shell, 'docker exec -it -w /var/www/html envhub-ams-php sh');
   assert.equal(php.workdir, '/var/www/html');
 });
+
+test('extensions the packages need are added to the chosen ones', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { missingExtensions, withNeededExtensions } = require('../main/project/composer-platform');
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'pdh-ext-'));
+  try {
+    assert.deepEqual(missingExtensions(folder), []);
+    fs.writeFileSync(path.join(folder, 'composer.lock'), JSON.stringify({
+      packages: [{ name: 'a/b', require: { 'ext-exif': '*', 'ext-json': '*' } }],
+      'packages-dev': [{ name: 'c/d', require: { 'ext-pcntl': '*' } }],
+    }));
+    fs.writeFileSync(path.join(folder, 'composer.json'), JSON.stringify({ require: { 'ext-gd': '*' } }));
+    // json is part of the PHP image already, so it is not added.
+    assert.deepEqual(missingExtensions(folder, ['gd']), ['exif', 'pcntl']);
+    assert.deepEqual(withNeededExtensions(folder, ['mysqli']), ['gd', 'exif', 'pcntl', 'mysqli']);
+  } finally {
+    fs.rmSync(folder, { recursive: true, force: true });
+  }
+});
