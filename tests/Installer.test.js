@@ -533,6 +533,26 @@ test('npm install in a container tries again with --force', () => {
   const { NODE_STACK_DEFS } = require('../main/stacks/node');
   for (const command of [VITE_COMMAND, ...Object.values(NODE_STACK_DEFS).map((d) => d.command)]) {
     assert.ok(command.includes('{ npm install || { echo "'), command);
-    assert.ok(command.includes('; npm install --force; }; } && npm run '), command);
+    assert.ok(command.includes('; npm install --force; }; } && '), command);
   }
+});
+
+test('a Laravel Mix project runs mix watch with a webpack that Mix can load', () => {
+  const { VITE_COMMAND } = require('../main/stacks/laravel');
+  assert.ok(VITE_COMMAND.includes('grep -q \'"laravel-mix"\' package.json'));
+  assert.ok(VITE_COMMAND.includes('npm run watch-poll'));
+  assert.ok(VITE_COMMAND.includes('[ ! -f node_modules/webpack/lib/SizeFormatHelpers.js ] || grep -q "hooks.validate" node_modules/webpack/lib/ProgressPlugin.js'));
+  assert.ok(VITE_COMMAND.includes('npm install --no-save --force webpack@5.105.4'));
+  // A Vite project still gets the Vite dev server.
+  assert.ok(VITE_COMMAND.includes('else npm run dev -- --host 0.0.0.0; fi'));
+});
+
+test('a Laravel Mix build counts as ready, it has no dev server', async () => {
+  const { waitForApp } = require('../main/docker/pipeline');
+  const config = { services: [{ name: 'node', image: 'node:22', command: ['sh', '-c', 'npm install && npm run dev'], ports: [{ host: 1, container: 5173 }] }] };
+  const run = async (args) => (args[0] === 'inspect'
+    ? { ok: true, stdout: 'running 0', stderr: '' }
+    : { ok: true, stdout: 'webpack compiled successfully\n', stderr: '' });
+  const res = await waitForApp({ projectName: 'x', config, report: () => {}, pollMs: 1, run });
+  assert.deepStrictEqual(res, { ok: true });
 });

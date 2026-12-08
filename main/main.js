@@ -780,6 +780,12 @@ function registerIpcHandlers() {
     }
 
     const res = await setupProject({ composeFile: file, projectName: spec.name, config: resolved, report, log, rebuild });
+    // The containers are up with these ports from here on, even when a later step (vendor, the app, the database)
+    // fails: remember them now, or the project would show the default ports (8080 ...) that another project has.
+    if (res.ok) {
+      projects.setAssignments(spec.name, portsOf(resolved));
+      projects.setHostPorts(spec.name, toSavedPorts(portsOf(resolved)));
+    }
     // The image now has these extensions, so the "rebuild needed" notice can go away.
     if (res.ok && spec.stack === 'laravel') projects.updateSpec(spec.name, { phpBuilt: spec.phpExtensions || [], phpBuiltVersion: spec.phpVersion });
     if (res.ok && spec.stack === 'laravel' && spec.vendorVolume === true) {
@@ -818,10 +824,6 @@ function registerIpcHandlers() {
       res.dbErrors = dbs.errors;
     }
     log.flush();
-    if (res.ok) {
-      projects.setAssignments(spec.name, portsOf(resolved));
-      projects.setHostPorts(spec.name, toSavedPorts(portsOf(resolved)));
-    }
     return { ...res, changed, ports: portsOf(resolved) };
     } finally {
       startingPorts.delete(spec.name);

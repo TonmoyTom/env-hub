@@ -144,11 +144,13 @@ function validateProject(project) {
       throw new Error(`keepOpen for service ${svc.name} must be true or false`);
     }
 
+    // The limit is for safety, not for users: commands typed by a user have their own, smaller limit (stacks/docker.js).
+    // The built-in Laravel frontend command (stacks/laravel.js) is about 1100 characters.
     if (svc.command !== undefined) {
       const bad = !Array.isArray(svc.command)
         || svc.command.length === 0
         || svc.command.length > 20
-        || svc.command.some((a) => typeof a !== 'string' || a.length > 1000 || a.includes('\0'));
+        || svc.command.some((a) => typeof a !== 'string' || a.length > 4000 || a.includes('\0'));
       if (bad) {
         throw new Error(`Invalid command for service ${svc.name}`);
       }

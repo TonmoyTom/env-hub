@@ -22,8 +22,29 @@ const OPTION_KEYS = ['mysql', 'redis', 'phpmyadmin', 'node', 'mailpit'];
 // Projects created before options existed had these services.
 const LEGACY_OPTIONS = { mysql: true, redis: true, phpmyadmin: false, node: false, mailpit: true };
 
+// Older Laravel projects build their assets with Laravel Mix instead of Vite. `npm run dev` then builds once and
+// exits, so the container restarted forever. Mix has no dev server: it runs `mix watch` instead, polling, because
+// file changes in a Windows or Mac folder do not reach the container as events. A project whose "dev" script is
+// Vite gets the Vite dev server, even when laravel-mix is still in package.json.
+// Laravel Mix 6 (its last version) does not work with the newest webpack. Without a package-lock.json npm installs it:
+//   webpack 5.107.0 and newer no longer have lib/SizeFormatHelpers (mix stops with "Cannot find module");
+//   webpack 5.106.0 and newer check the ProgressPlugin options later (hooks.validate), after webpackbar (used by
+//   Mix) replaced them with its own, so mix stops with "Invalid options object. Progress Plugin".
+// Both are checked in the files, not by version number. The last webpack without either problem is put in
+// node_modules (--no-save: package.json is not changed; --force: see npm.js).
+const MIX_WEBPACK = '5.105.4';
+const MIX_FIX =
+  'if [ -d node_modules/laravel-mix ] && [ -d node_modules/webpack ] && { [ ! -f node_modules/webpack/lib/SizeFormatHelpers.js ] || grep -q "hooks.validate" node_modules/webpack/lib/ProgressPlugin.js; }; ' +
+  `then echo "This webpack is too new for Laravel Mix. ProjectDockHub installs webpack ${MIX_WEBPACK} (package.json is not changed)"; ` +
+  `npm install --no-save --force webpack@${MIX_WEBPACK}; fi`;
+const MIX_WATCH =
+  `${MIX_FIX}; if grep -q '"watch-poll"' package.json; then npm run watch-poll; else npx mix watch -- --watch-options-poll=1000; fi`;
+const FRONTEND_RUN =
+  `if grep -q '"laravel-mix"' package.json && ! grep -Eq '"dev"[[:space:]]*:[[:space:]]*"[^"]*vite' package.json; ` +
+  `then echo "Laravel Mix project: running mix watch (it builds the assets, there is no dev server)"; ${MIX_WATCH}; ` +
+  'else npm run dev -- --host 0.0.0.0; fi';
 const VITE_COMMAND =
-  `if [ -f package.json ]; then ${withNpmInstall('npm run dev -- --host 0.0.0.0')}; ` +
+  `if [ -f package.json ]; then ${withNpmInstall(`{ ${FRONTEND_RUN}; }`)}; ` +
   "else echo 'No package.json yet'; tail -f /dev/null; fi";
 
 // Returns { mysql, redis, phpmyadmin, node, mailpit } as booleans. Throws on a bad combination.

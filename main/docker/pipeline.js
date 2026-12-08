@@ -11,6 +11,8 @@ const READY_TIMEOUT_MS = 15 * 60 * 1000;
 const READY_POLL_MS = 2000;
 // The app container restarted this many times while we waited: it crashes on start, waiting longer does not help.
 const MAX_RESTARTS = 3;
+// What webpack (Laravel Mix) prints after a build: "webpack compiled successfully", "webpack compiled with 1 error".
+const MIX_BUILT = /webpack compiled|mix compiled/i;
 
 // "a2318d6c47ec: Pull complete" (older Docker) or "a2318d6c47ec Pull complete" (newer).
 const LAYER_LINE = /^([0-9a-f]{12,64}):?\s+(.+)$/i;
@@ -121,12 +123,19 @@ async function waitForApp({ projectName, config, report, log = () => {}, timeout
       }
     }
 
-    const out = await run(['logs', '--tail', '3', container]);
+    const out = await run(['logs', '--tail', '30', container]);
     const lines = (out.stdout + out.stderr).split(/[\r\n]+/).map((l) => l.trim()).filter(Boolean);
     const newest = lines[lines.length - 1] || '';
     if (newest && newest !== lastLine) {
       lastLine = newest;
       log(newest);
+    }
+    // Laravel Mix (mix watch) has no dev server and never answers on the port: it is ready once it built the assets.
+    const built = lines.find((l) => MIX_BUILT.test(l));
+    if (built) {
+      log(built);
+      report('ready', 1, 'The assets are built (Laravel Mix watches for changes)');
+      return { ok: true };
     }
     const detail = status === 'restarting'
       ? 'The app is restarting, check the Logs'
